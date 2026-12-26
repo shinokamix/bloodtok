@@ -2,11 +2,15 @@
 /// Usage (from repository root):
 ///   blood run --release bloodtok_bench.main -- single [-e <encoding>] <vocab_path> <corpus_path> [iters] [--uncached] [--cold]
 ///   blood run --release bloodtok_bench.main -- batch  [-e <encoding>] <vocab_path> <jsonl_path> [iters]
+///   blood run --release bloodtok_bench.main -- suite  [data_dir] [iters]
+///   blood run --release bloodtok_bench.main -- chart  <results_path> <out_dir>
 namespace bloodtok_bench
 
 priv const USAGE: str = "usage:
   bloodtok_bench single [-e <encoding>] <vocab_path> <corpus_path> [iters] [--uncached] [--cold]
-  bloodtok_bench batch  [-e <encoding>] <vocab_path> <jsonl_path> [iters]"
+  bloodtok_bench batch  [-e <encoding>] <vocab_path> <jsonl_path> [iters]
+  bloodtok_bench suite  [data_dir] [iters]
+  bloodtok_bench chart  <results_path> <out_dir>"
 
 priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(s)?
@@ -127,15 +131,15 @@ priv fn run_single(label: str, vocab_path: str, enc_opt: Option<str>, corpus_pat
     0u8
 }
 
-priv fn run_batch(label: str, vocab_path: str, enc_opt: Option<str>, jsonl_path: str, iters: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
-    if iters == 0u64 {
-        std.sys.Stdio.eprintln("error: iters must be >= 1")
-        return 2u8
-    }
-    let .Some(tok) = load_bench_vocab(vocab_path, enc_opt) else { return 1u8 }
+priv struct BatchDocs {
+    docs: Vec<str>
+    total_bytes: u64
+}
+
+priv fn load_jsonl_docs(jsonl_path: str) -> Option<BatchDocs> needs { std.sys.Fs, std.sys.Stdio } {
     let raw: str = std.sys.Fs.read_text(jsonl_path) catch {
-        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("error: jsonl read"); return 1u8 }
-        std.Malformed { .. } => { std.sys.Stdio.eprintln("error: jsonl utf8"); return 1u8 }
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("error: failed to read $jsonl_path"); return .None }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("error: invalid utf8 in $jsonl_path"); return .None }
     }
     let lines: Vec<str> = raw.lines()
     let docs: Vec<str> = Vec.with_capacity<str>(lines.len())
@@ -151,7 +155,17 @@ priv fn run_batch(label: str, vocab_path: str, enc_opt: Option<str>, jsonl_path:
         total_bytes += s.len()
         docs.push(move s)
     }
-    let w: Vec<Vec<u32>> = tok.encode_batch(docs.view_of())
+    .Some(BatchDocs { docs: move docs, total_bytes: total_bytes })
+}
+
+priv fn run_batch(label: str, vocab_path: str, enc_opt: Option<str>, jsonl_path: str, iters: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if iters == 0u64 {
+        std.sys.Stdio.eprintln("error: iters must be >= 1")
+        return 2u8
+    }
+    let .Some(tok) = load_bench_vocab(vocab_path, enc_opt) else { return 1u8 }
+    let .Some(batch) = load_jsonl_docs(jsonl_path) else { return 1u8 }
+    let w: Vec<Vec<u32>> = tok.encode_batch(batch.docs.view_of())
     let total_toks: u64 = 0u64
     let batch_hash: u64 = 0xCBF2_9CE4_8422_2325u64
     for i in 0u64..w.len() {
@@ -163,7 +177,7 @@ priv fn run_batch(label: str, vocab_path: str, enc_opt: Option<str>, jsonl_path:
     let times: Vec<u64> = Vec.with_capacity<u64>(iters)
     for _ in 0u64..iters {
         let s0: u64 = std.perf.now_ns()
-        let res: Vec<Vec<u32>> = tok.encode_batch(docs.view_of())
+        let res: Vec<Vec<u32>> = tok.encode_batch(batch.docs.view_of())
         let dt: u64 = std.perf.now_ns() - s0
         let _ = res.len()
         times.push(dt)
@@ -171,13 +185,132 @@ priv fn run_batch(label: str, vocab_path: str, enc_opt: Option<str>, jsonl_path:
     times.sort()
     let best_ns: u64 = times[0u64]
     let med_ns: u64 = times[iters / 2u64]
-    let med_s: str = fmt_fixed2(mbs_100(total_bytes, med_ns))
-    let best_s: str = fmt_fixed2(mbs_100(total_bytes, best_ns))
+    let med_s: str = fmt_fixed2(mbs_100(batch.total_bytes, med_ns))
+    let best_s: str = fmt_fixed2(mbs_100(batch.total_bytes, best_ns))
     let hash_hex: str = std.text.fmt_hex_u64_upper(batch_hash, 16u64)
-    write_line("encoding=$label mode=batch_mt docs=${docs.len()} bytes=$total_bytes tokens=$total_toks fnv1a=$hash_hex med=${med_s}MB/s best=${best_s}MB/s") catch {
+    write_line("encoding=$label mode=batch_mt docs=${batch.docs.len()} bytes=${batch.total_bytes} tokens=$total_toks fnv1a=$hash_hex med=${med_s}MB/s best=${best_s}MB/s") catch {
         std.sys.IoError { .. } => return 1u8
     }
     0u8
+}
+
+priv fn ms_100(ns: u64) -> u64 {
+    ns / 10_000u64
+}
+
+priv fn run_suite_encoding(
+    label: str,
+    vocab_path: str,
+    enc_opt: Option<str>,
+    corpora_names: [str],
+    corpora_data: [Vec<u8>],
+    docs: [str],
+    batch_bytes: u64,
+    iters: u64,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    // Load time: 1 warmup + `iters` timed cold loads
+    let .Some(warm_tok) = load_bench_vocab(vocab_path, enc_opt) else { return 1u8 }
+    let _ = warm_tok
+    let load_times: Vec<u64> = Vec.with_capacity<u64>(iters)
+    let tok_opt: Option<bloodtok.Tokenizer> = .None
+    for _ in 0u64..iters {
+        let t0: u64 = std.perf.now_ns()
+        let .Some(t) = load_bench_vocab(vocab_path, enc_opt) else { return 1u8 }
+        load_times.push(std.perf.now_ns() - t0)
+        tok_opt = .Some(move t)
+    }
+    load_times.sort()
+    let load_med_s: str = fmt_fixed2(ms_100(load_times[iters / 2u64]))
+    write_line("BLOOD_LOAD $label $load_med_s") catch {
+        std.sys.IoError { .. } => return 1u8
+    }
+    let .Some(tok) = tok_opt else { return 1u8 }
+
+    // 1-thread cold-cache per-corpus throughput
+    let encoder = tok.encoder(true)
+    for ci in 0u64..corpora_names.len {
+        let cname: str = corpora_names[ci]
+        let bytes: [u8] = corpora_data[ci].view_of()
+        let n_bytes: u64 = bytes.len
+        let out: Vec<u32> = Vec.with_capacity<u32>((n_bytes >> 2u64) + 64u64)
+        encoder.clear_cache()
+        encoder.encode_into(bytes, mut out)
+        let n_tokens: u64 = out.len()
+        let checksum: u64 = fnv1a_tokens(out.view_of())
+
+        let times: Vec<u64> = Vec.with_capacity<u64>(iters)
+        let allocs_before: u64 = std.perf.heap_allocs()
+        for _ in 0u64..iters {
+            out.clear()
+            encoder.clear_cache()
+            let s0: u64 = std.perf.now_ns()
+            encoder.encode_into(bytes, mut out)
+            times.push(std.perf.now_ns() - s0)
+        }
+        let hot_allocs: u64 = std.perf.heap_allocs() - allocs_before
+        times.sort()
+        let med_s: str = fmt_fixed2(mbs_100(n_bytes, times[iters / 2u64]))
+        let hash_hex: str = std.text.fmt_hex_u64_upper(checksum, 16u64)
+        write_line("BLOOD_1T $label $cname $med_s $hash_hex $n_tokens $hot_allocs") catch {
+            std.sys.IoError { .. } => return 1u8
+        }
+    }
+
+    // Multi-thread batch
+    let w: Vec<Vec<u32>> = tok.encode_batch(docs)
+    let total_toks: u64 = 0u64
+    let batch_hash: u64 = 0xCBF2_9CE4_8422_2325u64
+    for i in 0u64..w.len() {
+        let row: [u32] = w[i].view_of()
+        total_toks += row.len
+        batch_hash = fnv1a_tokens_step(batch_hash, row)
+    }
+    let btimes: Vec<u64> = Vec.with_capacity<u64>(iters)
+    for _ in 0u64..iters {
+        let s0: u64 = std.perf.now_ns()
+        let res: Vec<Vec<u32>> = tok.encode_batch(docs)
+        btimes.push(std.perf.now_ns() - s0)
+        let _ = res.len()
+    }
+    btimes.sort()
+    let bmed_s: str = fmt_fixed2(mbs_100(batch_bytes, btimes[iters / 2u64]))
+    let bhash_hex: str = std.text.fmt_hex_u64_upper(batch_hash, 16u64)
+    write_line("BLOOD_MT $label batch_1000 $bmed_s $total_toks $bhash_hex") catch {
+        std.sys.IoError { .. } => return 1u8
+    }
+    0u8
+}
+
+priv fn run_suite(data_dir: str, iters: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if iters == 0u64 {
+        std.sys.Stdio.eprintln("error: iters must be >= 1")
+        return 2u8
+    }
+    let corpora_names: Vec<str> = ["english.txt", "agentic-swe.txt", "russian.txt", "chinese.txt"]
+    let corpora_data: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(4u64)
+    for i in 0u64..corpora_names.len() {
+        let cpath: str = "$data_dir/corpora/${corpora_names[i]}"
+        let raw = std.sys.Fs.read(cpath) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to read corpus: $cpath")
+                return 1u8
+            }
+        }
+        corpora_data.push(move raw)
+    }
+
+    let .Some(batch) = load_jsonl_docs("$data_dir/corpora/batch_1000.jsonl") else { return 1u8 }
+    let cnames: [str] = corpora_names.view_of()
+    let cdata: [Vec<u8>] = corpora_data.view_of()
+    let dview: [str] = batch.docs.view_of()
+
+    let rc = run_suite_encoding("cl100k_base", "$data_dir/vocabs/cl100k_base.tiktoken", .Some("cl100k_base"), cnames, cdata, dview, batch.total_bytes, iters)
+    if rc != 0u8 { return rc }
+    let rc2 = run_suite_encoding("o200k_base", "$data_dir/vocabs/o200k_base.tiktoken", .Some("o200k_base"), cnames, cdata, dview, batch.total_bytes, iters)
+    if rc2 != 0u8 { return rc2 }
+    let rc3 = run_suite_encoding("gpt2", "$data_dir/vocabs/gpt2_tokenizer.json", .None, cnames, cdata, dview, batch.total_bytes, iters)
+    if rc3 != 0u8 { return rc3 }
+    run_suite_encoding("qwen2.5", "$data_dir/vocabs/qwen25_tokenizer.json", .None, cnames, cdata, dview, batch.total_bytes, iters)
 }
 
 pub fn main() -> u8 {
@@ -187,11 +320,36 @@ pub fn main() -> u8 {
             write_line(USAGE) catch { std.sys.IoError { .. } => return 1u8 }
             return 0u8
         }
-        if args.len() < 3u64 {
+        if args.len() < 1u64 {
             std.sys.Stdio.eprintln(USAGE)
             return 2u8
         }
         let sub = args[0u64]
+        if sub == "suite" {
+            let data_dir: str = if args.len() >= 2u64 { args[1u64].clone() } else { "data" }
+            let iters: u64 = if args.len() >= 3u64 {
+                std.num.parse_u64(args[2u64]) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => {
+                        std.sys.Stdio.eprintln("error: invalid iteration count")
+                        return 2u8
+                    }
+                }
+            } else {
+                5u64
+            }
+            return run_suite(data_dir, iters)
+        }
+        if sub == "chart" {
+            if args.len() != 3u64 {
+                std.sys.Stdio.eprintln(USAGE)
+                return 2u8
+            }
+            return run_chart(args[1u64], args[2u64])
+        }
+        if args.len() < 3u64 {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2u8
+        }
         if sub != "single" && sub != "batch" {
             std.sys.Stdio.eprintln("error: unknown bench subcommand: $sub")
             std.sys.Stdio.eprintln(USAGE)

@@ -1,0 +1,679 @@
+/// Parity verifier, minimal dark/light SVG benchmark generator, and Markdown table printer.
+namespace bloodtok_bench
+
+priv struct Theme {
+    bg: str
+    border: str
+    rule: str
+    fg: str
+    sub: str
+    muted: str
+    accent: str
+    accent_soft: str
+    rival: str
+}
+
+priv struct Native1T {
+    engine: str
+    enc: str
+    corpus: str
+    mib_100: u64
+    fnv1a: str
+    tokens: u64
+}
+
+priv struct NativeMT {
+    engine: str
+    enc: str
+    mib_100: u64
+    tokens: u64
+    fnv1a: str
+}
+
+priv struct LoadRow {
+    engine: str
+    enc: str
+    ms_100: u64
+}
+
+priv struct Py1T {
+    engine: str
+    enc: str
+    corpus: str
+    rival_100: u64
+    list_100: u64
+    arr_100: u64
+    cnt_100: u64
+    tokens: u64
+}
+
+priv struct PyMT {
+    engine: str
+    enc: str
+    threads: u64
+    rival_100: u64
+    list_100: u64
+    tokens: u64
+}
+
+priv struct BenchData {
+    cpu: str
+    os: str
+    threads: str
+    date: str
+    tiktoken_ver: str
+    tokenizers_ver: str
+    python_ver: str
+    rust_loads: Vec<LoadRow>
+    blood_loads: Vec<LoadRow>
+    rust_1t: Vec<Native1T>
+    blood_1t: Vec<Native1T>
+    rust_mt: Vec<NativeMT>
+    blood_mt: Vec<NativeMT>
+    py_1t: Vec<Py1T>
+    py_mt: Vec<PyMT>
+}
+
+priv fn dark_theme() -> Theme {
+    Theme {
+        bg: "#0d1117",
+        border: "#21262d",
+        rule: "#21262d",
+        fg: "#e6edf3",
+        sub: "#8b949e",
+        muted: "#6e7681",
+        accent: "#dc1f3a",
+        accent_soft: "#9e2337",
+        rival: "#30363d",
+    }
+}
+
+priv fn light_theme() -> Theme {
+    Theme {
+        bg: "#ffffff",
+        border: "#d0d7de",
+        rule: "#e5e7eb",
+        fg: "#1f2328",
+        sub: "#59636e",
+        muted: "#818b98",
+        accent: "#dc1f3a",
+        accent_soft: "#e56b7d",
+        rival: "#d0d7de",
+    }
+}
+
+priv fn parse_fixed2(s: str) -> u64 {
+    let whole: u64 = 0u64
+    let frac: u64 = 0u64
+    let frac_digits: u64 = 0u64
+    let seen_dot: bool = false
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b == '.' {
+            seen_dot = true
+        } else if b >= '0' && b <= '9' {
+            let d: u64 = (b - '0').to_u64()
+            if !seen_dot {
+                whole = whole * 10u64 + d
+            } else if frac_digits < 2u64 {
+                frac = frac * 10u64 + d
+                frac_digits += 1u64
+            }
+        }
+    }
+    while frac_digits < 2u64 {
+        frac *= 10u64
+        frac_digits += 1u64
+    }
+    whole * 100u64 + frac
+}
+
+priv fn parse_u64_lossy(s: str) -> u64 {
+    std.num.parse_u64(s) catch {
+        std.Malformed { .. } | std.Overflow { .. } => 0u64
+    }
+}
+
+priv fn substr(bytes: [u8], start: u64, end: u64, fallback: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity<u8>(end - start)
+    for i in start..end {
+        out.push(bytes[i])
+    }
+    std.text.from_utf8(out) catch {
+        std.Malformed { .. } => fallback.clone()
+    }
+}
+
+priv fn split_ws(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let raw: Vec<u8> = std.bytes.of_str(line)
+    let bytes: [u8] = raw.view_of()
+    let i: u64 = 0u64
+    while i < bytes.len {
+        while i < bytes.len && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\r') {
+            i += 1u64
+        }
+        let start: u64 = i
+        while i < bytes.len && bytes[i] != ' ' && bytes[i] != '\t' && bytes[i] != '\r' {
+            i += 1u64
+        }
+        if i > start {
+            out.push(substr(bytes, start, i, line))
+        }
+    }
+    out
+}
+
+priv fn join_from(parts: [str], start: u64) -> str {
+    let out: str = ""
+    for i in start..parts.len {
+        if i > start { out = "$out " }
+        out = "$out${parts[i]}"
+    }
+    out
+}
+
+priv fn fmt_fixed1(val_100: u64) -> str {
+    let tenths: u64 = (val_100 + 5u64) / 10u64
+    "${tenths / 10u64}.${tenths % 10u64}"
+}
+
+priv fn fmt_fixed0(val_100: u64) -> str {
+    "${(val_100 + 50u64) / 100u64}"
+}
+
+priv fn ratio_100(num: u64, den: u64) -> u64 {
+    if den == 0u64 { return 0u64 }
+    (num * 100u64 + den / 2u64) / den
+}
+
+priv fn fmt_speedup(r_100: u64) -> str {
+    if r_100 >= 110u64 { "${fmt_fixed1(r_100)}×" } else { "${fmt_fixed2(r_100)}×" }
+}
+
+priv fn bar_width_10(val: u64, max_val: u64, max_px: u64) -> u64 {
+    if max_val == 0u64 || val == 0u64 { return 30u64 }
+    let w10: u64 = (val * max_px * 10u64 + max_val / 2u64) / max_val
+    if w10 < 30u64 { 30u64 } else { w10 }
+}
+
+priv fn fmt_px10(px_10: u64) -> str {
+    "${px_10 / 10u64}.${px_10 % 10u64}"
+}
+
+priv fn xml_escape(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len())
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b == '&' {
+            out.push('&'); out.push('a'); out.push('m'); out.push('p'); out.push(';')
+        } else if b == '<' {
+            out.push('&'); out.push('l'); out.push('t'); out.push(';')
+        } else if b == '>' {
+            out.push('&'); out.push('g'); out.push('t'); out.push(';')
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8(out) catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn short_cpu(cpu: str) -> str {
+    let raw: Vec<u8> = std.bytes.of_str(cpu)
+    let bytes: [u8] = raw.view_of()
+    let start: u64 = if cpu.starts_with("AMD ") { 4u64 } else { 0u64 }
+    let end: u64 = bytes.len
+    for i in start..bytes.len {
+        if i + 5u64 <= bytes.len && bytes[i] == ' ' && bytes[i + 1u64] == 'w' && bytes[i + 2u64] == 'i' && bytes[i + 3u64] == 't' && bytes[i + 4u64] == 'h' {
+            end = i
+            break
+        }
+    }
+    substr(bytes, start, end, cpu)
+}
+
+priv fn short_enc(enc: str) -> str {
+    if enc == "cl100k_base" { "cl100k" }
+    else if enc == "o200k_base" { "o200k" }
+    else { enc.clone() }
+}
+
+priv fn major_minor(ver: str) -> str {
+    let dots: u64 = 0u64
+    let end: u64 = ver.len()
+    for i in 0u64..ver.len() {
+        if ver.byte(i) == '.' {
+            dots += 1u64
+            if dots == 2u64 {
+                end = i
+                break
+            }
+        }
+    }
+    let raw: Vec<u8> = std.bytes.of_str(ver)
+    substr(raw.view_of(), 0u64, end, ver)
+}
+
+priv fn py_baseline_label(data: BenchData, engine: str) -> str {
+    if engine == "tokenizers" {
+        "tokenizers ${major_minor(data.tokenizers_ver)}"
+    } else if engine == "tiktoken" {
+        "tiktoken ${major_minor(data.tiktoken_ver)}"
+    } else {
+        engine.clone()
+    }
+}
+
+priv fn rust_baseline_label(engine: str) -> str {
+    if engine == "hf-rs" { "tokenizers 1.0" }
+    else if engine == "tiktoken-rs" { "tiktoken-rs 0.12" }
+    else { engine.clone() }
+}
+
+priv fn find_1t(rows: [Native1T], enc: str, corpus: str) -> Option<u64> {
+    for i in 0u64..rows.len {
+        if rows[i].enc == enc && rows[i].corpus == corpus { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_mt(rows: [NativeMT], enc: str) -> Option<u64> {
+    for i in 0u64..rows.len {
+        if rows[i].enc == enc { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_load(rows: [LoadRow], enc: str) -> Option<u64> {
+    for i in 0u64..rows.len {
+        if rows[i].enc == enc { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_py_1t(rows: [Py1T], enc: str, corpus: str) -> Option<u64> {
+    for i in 0u64..rows.len {
+        if rows[i].enc == enc && rows[i].corpus == corpus { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_py_mt(rows: [PyMT], enc: str) -> Option<u64> {
+    for i in 0u64..rows.len {
+        if rows[i].enc == enc { return .Some(i) }
+    }
+    .None
+}
+
+priv fn parse_results(raw: str) -> BenchData {
+    let data = BenchData {
+        cpu: "Unknown CPU",
+        os: "Linux x86_64",
+        threads: "16",
+        date: "",
+        tiktoken_ver: "0.14.0",
+        tokenizers_ver: "1.0.1",
+        python_ver: "3.13",
+        rust_loads: [],
+        blood_loads: [],
+        rust_1t: [],
+        blood_1t: [],
+        rust_mt: [],
+        blood_mt: [],
+        py_1t: [],
+        py_mt: [],
+    }
+    let lines: Vec<str> = raw.lines()
+    for i in 0u64..lines.len() {
+        let parts: Vec<str> = split_ws(lines[i])
+        if parts.len() < 3u64 { continue }
+        let tag: str = parts[0u64]
+        if tag == "META" {
+            let key: str = parts[1u64]
+            let val: str = join_from(parts.view_of(), 2u64)
+            if key == "cpu" { data.cpu = move val }
+            else if key == "os" { data.os = move val }
+            else if key == "threads" { data.threads = move val }
+            else if key == "date" { data.date = move val }
+            else if key == "tiktoken_version" { data.tiktoken_ver = move val }
+            else if key == "tokenizers_version" { data.tokenizers_ver = move val }
+            else if key == "python_version" { data.python_ver = move val }
+        } else if tag == "RUST_LOAD" && parts.len() >= 4u64 {
+            data.rust_loads.push(LoadRow { engine: parts[1u64].clone(), enc: parts[2u64].clone(), ms_100: parse_fixed2(parts[3u64]) })
+        } else if tag == "BLOOD_LOAD" && parts.len() >= 3u64 {
+            data.blood_loads.push(LoadRow { engine: "bloodtok", enc: parts[1u64].clone(), ms_100: parse_fixed2(parts[2u64]) })
+        } else if tag == "RUST_1T" && parts.len() >= 7u64 {
+            data.rust_1t.push(Native1T { engine: parts[1u64].clone(), enc: parts[2u64].clone(), corpus: parts[3u64].clone(), mib_100: parse_fixed2(parts[4u64]), fnv1a: parts[5u64].clone(), tokens: parse_u64_lossy(parts[6u64]) })
+        } else if tag == "BLOOD_1T" && parts.len() >= 6u64 {
+            data.blood_1t.push(Native1T { engine: "bloodtok", enc: parts[1u64].clone(), corpus: parts[2u64].clone(), mib_100: parse_fixed2(parts[3u64]), fnv1a: parts[4u64].clone(), tokens: parse_u64_lossy(parts[5u64]) })
+        } else if tag == "RUST_MT" && parts.len() >= 7u64 {
+            data.rust_mt.push(NativeMT { engine: parts[1u64].clone(), enc: parts[2u64].clone(), mib_100: parse_fixed2(parts[4u64]), tokens: parse_u64_lossy(parts[5u64]), fnv1a: parts[6u64].clone() })
+        } else if tag == "BLOOD_MT" && parts.len() >= 6u64 {
+            data.blood_mt.push(NativeMT { engine: "bloodtok", enc: parts[1u64].clone(), mib_100: parse_fixed2(parts[3u64]), tokens: parse_u64_lossy(parts[4u64]), fnv1a: parts[5u64].clone() })
+        } else if tag == "PY_1T" && parts.len() >= 9u64 {
+            data.py_1t.push(Py1T { engine: parts[1u64].clone(), enc: parts[2u64].clone(), corpus: parts[3u64].clone(), rival_100: parse_fixed2(parts[4u64]), list_100: parse_fixed2(parts[5u64]), arr_100: parse_fixed2(parts[6u64]), cnt_100: parse_fixed2(parts[7u64]), tokens: parse_u64_lossy(parts[8u64]) })
+        } else if tag == "PY_MT" && parts.len() >= 8u64 {
+            data.py_mt.push(PyMT { engine: parts[1u64].clone(), enc: parts[2u64].clone(), threads: parse_u64_lossy(parts[4u64]), rival_100: parse_fixed2(parts[5u64]), list_100: parse_fixed2(parts[6u64]), tokens: parse_u64_lossy(parts[7u64]) })
+        }
+    }
+    data
+}
+
+priv fn verify_parity(data: BenchData) -> bool needs { std.sys.Stdio } {
+    if data.blood_1t.len() == 0u64 || data.rust_1t.len() == 0u64 {
+        std.sys.Stdio.eprintln("error: missing native benchmark results")
+        return false
+    }
+    for i in 0u64..data.blood_1t.len() {
+        let b = data.blood_1t[i]
+        let .Some(ri) = find_1t(data.rust_1t.view_of(), b.enc, b.corpus) else {
+            std.sys.Stdio.eprintln("error: missing Rust 1T baseline for ${b.enc}/${b.corpus}")
+            return false
+        }
+        let r = data.rust_1t[ri]
+        if b.tokens != r.tokens || b.fnv1a != r.fnv1a {
+            std.sys.Stdio.eprintln("PARITY MISMATCH 1T ${b.enc}/${b.corpus}")
+            return false
+        }
+    }
+    for i in 0u64..data.blood_mt.len() {
+        let b = data.blood_mt[i]
+        let .Some(ri) = find_mt(data.rust_mt.view_of(), b.enc) else {
+            std.sys.Stdio.eprintln("error: missing Rust MT baseline for ${b.enc}")
+            return false
+        }
+        let r = data.rust_mt[ri]
+        if b.tokens != r.tokens || b.fnv1a != r.fnv1a {
+            std.sys.Stdio.eprintln("PARITY MISMATCH MT ${b.enc}")
+            return false
+        }
+    }
+    for i in 0u64..data.py_1t.len() {
+        let p = data.py_1t[i]
+        let .Some(bi) = find_1t(data.blood_1t.view_of(), p.enc, p.corpus) else {
+            std.sys.Stdio.eprintln("error: missing Blood 1T row for Python ${p.enc}/${p.corpus}")
+            return false
+        }
+        if p.tokens != data.blood_1t[bi].tokens {
+            std.sys.Stdio.eprintln("PARITY MISMATCH PY 1T ${p.enc}/${p.corpus}")
+            return false
+        }
+    }
+    for i in 0u64..data.py_mt.len() {
+        let p = data.py_mt[i]
+        let .Some(bi) = find_mt(data.blood_mt.view_of(), p.enc) else {
+            std.sys.Stdio.eprintln("error: missing Blood MT row for Python ${p.enc}")
+            return false
+        }
+        if p.tokens != data.blood_mt[bi].tokens {
+            std.sys.Stdio.eprintln("PARITY MISMATCH PY MT ${p.enc}")
+            return false
+        }
+    }
+    true
+}
+
+priv fn render_svg(data: BenchData, t: Theme) -> str {
+    let cpu_s: str = xml_escape(short_cpu(data.cpu))
+    let os_s: str = xml_escape(data.os)
+    let th_s: str = xml_escape(data.threads)
+
+    let lines: Vec<str> = []
+    lines.push("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 820 504\" width=\"820\" height=\"504\" role=\"img\" aria-label=\"bloodtok throughput benchmarks\">")
+    lines.push("<defs><style>")
+    lines.push("  .sec { font: 600 13.5px ui-sans-serif, system-ui, -apple-system, \"Segoe UI\", sans-serif; fill: ${t.fg}; }")
+    lines.push("  .unit { font: 400 12px ui-sans-serif, system-ui, -apple-system, \"Segoe UI\", sans-serif; fill: ${t.sub}; }")
+    lines.push("  .meta { font: 400 11.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: ${t.muted}; }")
+    lines.push("  .lbl { font: 400 12.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: ${t.fg}; }")
+    lines.push("  .val { font: 600 11.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: ${t.fg}; }")
+    lines.push("  .val-mid { font: 400 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: ${t.sub}; }")
+    lines.push("  .val-dim { font: 400 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: ${t.muted}; }")
+    lines.push("  .ratio { font: 600 12.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: ${t.accent}; }")
+    lines.push("  .ratio-sub { font: 400 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: ${t.sub}; }")
+    lines.push("  .ratio-dim { font: 500 12px ui-monospace, SFMono-Regular, Menlo, monospace; fill: ${t.sub}; }")
+    lines.push("  .foot { font: 400 11px ui-sans-serif, system-ui, -apple-system, \"Segoe UI\", sans-serif; fill: ${t.muted}; }")
+    lines.push("</style></defs>")
+
+    lines.push("<rect width=\"820\" height=\"504\" rx=\"6\" fill=\"${t.bg}\" stroke=\"${t.border}\" stroke-width=\"1\"/>")
+
+    let encs: Vec<str> = ["o200k_base", "cl100k_base", "gpt2", "qwen2.5"]
+    let bar_x: u64 = 124u64
+    let max_px: u64 = 452u64
+
+    // Section 1: Python 1-thread (5 MiB English, all 4 encodings vs tiktoken & tokenizers)
+    lines.push("<text x=\"32\" y=\"36\" class=\"sec\">Python, 1-thread <tspan class=\"unit\">(5 MiB English, MiB/s)</tspan></text>")
+    lines.push("<text x=\"788\" y=\"36\" text-anchor=\"end\" class=\"meta\">${cpu_s}, ${os_s} (${th_s}T)</text>")
+
+    lines.push("<rect x=\"32\" y=\"50\" width=\"10\" height=\"8\" rx=\"1.5\" fill=\"${t.accent}\"/>")
+    lines.push("<text x=\"47\" y=\"58\" class=\"unit\">bloodtok array</text>")
+    lines.push("<rect x=\"152\" y=\"50\" width=\"10\" height=\"8\" rx=\"1.5\" fill=\"${t.accent_soft}\"/>")
+    lines.push("<text x=\"167\" y=\"58\" class=\"unit\">bloodtok list</text>")
+    lines.push("<rect x=\"264\" y=\"50\" width=\"10\" height=\"8\" rx=\"1.5\" fill=\"${t.rival}\"/>")
+    lines.push("<text x=\"279\" y=\"58\" class=\"unit\">tiktoken / tokenizers</text>")
+
+    let py_max: u64 = 1u64
+    for i in 0u64..encs.len() {
+        if find_py_1t(data.py_1t.view_of(), encs[i], "english.txt") is .Some(pi) {
+            let r = data.py_1t[pi]
+            if r.arr_100 > py_max { py_max = r.arr_100 }
+            if r.list_100 > py_max { py_max = r.list_100 }
+            if r.rival_100 > py_max { py_max = r.rival_100 }
+        }
+    }
+
+    for i in 0u64..encs.len() {
+        let ry: u64 = 76u64 + i * 44u64
+        if find_py_1t(data.py_1t.view_of(), encs[i], "english.txt") is .Some(pi) {
+            let r = data.py_1t[pi]
+            let eng: str = py_baseline_label(data, r.engine)
+            let wa: u64 = bar_width_10(r.arr_100, py_max, max_px)
+            let wl: u64 = bar_width_10(r.list_100, py_max, max_px)
+            let wr: u64 = bar_width_10(r.rival_100, py_max, max_px)
+            let xa: u64 = bar_x * 10u64 + wa + 80u64
+            let xl: u64 = bar_x * 10u64 + wl + 80u64
+            let xr: u64 = bar_x * 10u64 + wr + 80u64
+            let sp_a: u64 = ratio_100(r.arr_100, r.rival_100)
+            let sp_l: u64 = ratio_100(r.list_100, r.rival_100)
+            let a_cls: str = if sp_a >= 105u64 { "ratio" } else { "ratio-dim" }
+
+            lines.push("<text x=\"32\" y=\"${ry + 20u64}\" class=\"lbl\">${short_enc(encs[i])}</text>")
+
+            lines.push("<rect x=\"${bar_x}\" y=\"${ry}\" width=\"${fmt_px10(wa)}\" height=\"10\" rx=\"2\" fill=\"${t.accent}\"/>")
+            lines.push("<text x=\"${fmt_px10(xa)}\" y=\"${ry + 9u64}\" class=\"val\">${fmt_fixed1(r.arr_100)}</text>")
+
+            lines.push("<rect x=\"${bar_x}\" y=\"${ry + 12u64}\" width=\"${fmt_px10(wl)}\" height=\"9\" rx=\"2\" fill=\"${t.accent_soft}\"/>")
+            lines.push("<text x=\"${fmt_px10(xl)}\" y=\"${ry + 20u64}\" class=\"val-mid\">${fmt_fixed1(r.list_100)}</text>")
+
+            lines.push("<rect x=\"${bar_x}\" y=\"${ry + 23u64}\" width=\"${fmt_px10(wr)}\" height=\"8\" rx=\"2\" fill=\"${t.rival}\"/>")
+            lines.push("<text x=\"${fmt_px10(xr)}\" y=\"${ry + 31u64}\" class=\"val-mid\">${fmt_fixed1(r.rival_100)}<tspan dx=\"6\" class=\"val-dim\">${eng}</tspan></text>")
+
+            lines.push("<text x=\"788\" y=\"${ry + 14u64}\" text-anchor=\"end\"><tspan class=\"${a_cls}\">${fmt_speedup(sp_a)}</tspan><tspan dx=\"4\" class=\"ratio-sub\">array</tspan></text>")
+            lines.push("<text x=\"788\" y=\"${ry + 29u64}\" text-anchor=\"end\" class=\"ratio-sub\">${fmt_speedup(sp_l)} list</text>")
+        }
+    }
+
+    // Divider
+    lines.push("<line x1=\"32\" y1=\"262\" x2=\"788\" y2=\"262\" stroke=\"${t.rule}\" stroke-width=\"1\"/>")
+
+    // Section 2: Native Blood vs Rust (16-thread batch, exact same 4 encodings)
+    lines.push("<text x=\"32\" y=\"290\" class=\"sec\">Native Blood vs Rust, ${th_s}-thread batch <tspan class=\"unit\">(20 MiB multilingual, MiB/s)</tspan></text>")
+    lines.push("<rect x=\"598\" y=\"281\" width=\"10\" height=\"8\" rx=\"1.5\" fill=\"${t.accent}\"/>")
+    lines.push("<text x=\"613\" y=\"289\" class=\"unit\">bloodtok</text>")
+    lines.push("<rect x=\"684\" y=\"281\" width=\"10\" height=\"8\" rx=\"1.5\" fill=\"${t.rival}\"/>")
+    lines.push("<text x=\"699\" y=\"289\" class=\"unit\">Rust baseline</text>")
+
+    let mt_max: u64 = 1u64
+    for i in 0u64..encs.len() {
+        if find_mt(data.blood_mt.view_of(), encs[i]) is .Some(bi) {
+            if data.blood_mt[bi].mib_100 > mt_max { mt_max = data.blood_mt[bi].mib_100 }
+        }
+        if find_mt(data.rust_mt.view_of(), encs[i]) is .Some(ri) {
+            if data.rust_mt[ri].mib_100 > mt_max { mt_max = data.rust_mt[ri].mib_100 }
+        }
+    }
+
+    for i in 0u64..encs.len() {
+        let ry: u64 = 308u64 + i * 38u64
+        if find_mt(data.blood_mt.view_of(), encs[i]) is .Some(bi) {
+            if find_mt(data.rust_mt.view_of(), encs[i]) is .Some(ri) {
+                let bv: u64 = data.blood_mt[bi].mib_100
+                let rv: u64 = data.rust_mt[ri].mib_100
+                let eng: str = rust_baseline_label(data.rust_mt[ri].engine)
+                let wb: u64 = bar_width_10(bv, mt_max, max_px)
+                let wr: u64 = bar_width_10(rv, mt_max, max_px)
+                let xb: u64 = bar_x * 10u64 + wb + 80u64
+                let xr: u64 = bar_x * 10u64 + wr + 80u64
+                let sp: u64 = ratio_100(bv, rv)
+                let rcls: str = if sp >= 105u64 { "ratio" } else { "ratio-dim" }
+
+                lines.push("<text x=\"32\" y=\"${ry + 17u64}\" class=\"lbl\">${short_enc(encs[i])}</text>")
+                lines.push("<rect x=\"${bar_x}\" y=\"${ry}\" width=\"${fmt_px10(wb)}\" height=\"12\" rx=\"2\" fill=\"${t.accent}\"/>")
+                lines.push("<text x=\"${fmt_px10(xb)}\" y=\"${ry + 10u64}\" class=\"val\">${fmt_fixed0(bv)}</text>")
+                lines.push("<rect x=\"${bar_x}\" y=\"${ry + 15u64}\" width=\"${fmt_px10(wr)}\" height=\"9\" rx=\"2\" fill=\"${t.rival}\"/>")
+                lines.push("<text x=\"${fmt_px10(xr)}\" y=\"${ry + 23u64}\" class=\"val-mid\">${fmt_fixed0(rv)}<tspan dx=\"6\" class=\"val-dim\">${eng}</tspan></text>")
+                lines.push("<text x=\"788\" y=\"${ry + 17u64}\" text-anchor=\"end\" class=\"${rcls}\">${fmt_speedup(sp)}</text>")
+            }
+        }
+    }
+
+    // Footer
+    lines.push("<line x1=\"32\" y1=\"468\" x2=\"788\" y2=\"468\" stroke=\"${t.rule}\" stroke-width=\"1\"/>")
+    lines.push("<text x=\"32\" y=\"488\" class=\"foot\">Median of 5 runs, cold cache, zero unsafe, FNV-1a token parity verified</text>")
+    lines.push("<text x=\"788\" y=\"488\" text-anchor=\"end\" class=\"foot\">bench/run.sh</text>")
+    lines.push("</svg>")
+
+    let out: str = ""
+    for i in 0u64..lines.len() {
+        out = "$out${lines[i]}\n"
+    }
+    out
+}
+
+priv fn print_py_table(data: BenchData, title: str, rival_col: str, encs: [str], corpora: [str]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    write_line(title)?
+    write_line("")?
+    write_line("| Encoding | Workload | ${rival_col} | bloodtok `list` | bloodtok `array` | bloodtok `count` |")?
+    write_line("|---|---|---:|---:|---:|---:|")?
+    for ei in 0u64..encs.len {
+        let enc = encs[ei]
+        for ci in 0u64..corpora.len {
+            if find_py_1t(data.py_1t.view_of(), enc, corpora[ci]) is .Some(pi) {
+                let r = data.py_1t[pi]
+                let sl = fmt_speedup(ratio_100(r.list_100, r.rival_100))
+                let sa = fmt_speedup(ratio_100(r.arr_100, r.rival_100))
+                let sc = fmt_speedup(ratio_100(r.cnt_100, r.rival_100))
+                write_line("| `${enc}` | `${corpora[ci]}` | ${fmt_fixed1(r.rival_100)} MiB/s | ${fmt_fixed1(r.list_100)} MiB/s (${sl}) | ${fmt_fixed1(r.arr_100)} MiB/s (${sa}) | ${fmt_fixed1(r.cnt_100)} MiB/s (${sc}) |")?
+            }
+        }
+        if find_py_mt(data.py_mt.view_of(), enc) is .Some(mi) {
+            let m = data.py_mt[mi]
+            let sm = fmt_speedup(ratio_100(m.list_100, m.rival_100))
+            write_line("| `${enc}` | ${m.threads}T batch | ${fmt_fixed1(m.rival_100)} MiB/s | ${fmt_fixed1(m.list_100)} MiB/s (${sm}) | — | — |")?
+        }
+    }
+    write_line("")?
+}
+
+priv fn print_markdown_tables(data: BenchData) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let corpora: Vec<str> = ["english.txt", "agentic-swe.txt", "russian.txt", "chinese.txt"]
+    let tt_encs: Vec<str> = ["o200k_base", "cl100k_base"]
+    let hf_encs: Vec<str> = ["gpt2", "qwen2.5"]
+
+    print_py_table(data, "### Python bindings vs `tiktoken ${data.tiktoken_ver}` (Python ${data.python_ver})", "tiktoken", tt_encs.view_of(), corpora.view_of())?
+    print_py_table(data, "### Python bindings vs Hugging Face `tokenizers ${data.tokenizers_ver}` (Python ${data.python_ver})", "tokenizers", hf_encs.view_of(), corpora.view_of())?
+
+    write_line("### Native bloodtok vs `tiktoken-rs 0.12.1`")?
+    write_line("")?
+    write_line("| Encoding | Workload | tiktoken-rs | bloodtok | Speedup |")?
+    write_line("|---|---|---:|---:|---:|")?
+    for ei in 0u64..tt_encs.len() {
+        let enc = tt_encs[ei]
+        if find_load(data.blood_loads.view_of(), enc) is .Some(bi) {
+            if find_load(data.rust_loads.view_of(), enc) is .Some(ri) {
+                let sp = fmt_speedup(ratio_100(data.rust_loads[ri].ms_100, data.blood_loads[bi].ms_100))
+                write_line("| `${enc}` | Load | ${fmt_fixed1(data.rust_loads[ri].ms_100)} ms | ${fmt_fixed1(data.blood_loads[bi].ms_100)} ms | ${sp} |")?
+            }
+        }
+        for ci in 0u64..corpora.len() {
+            if find_1t(data.blood_1t.view_of(), enc, corpora[ci]) is .Some(bi) {
+                if find_1t(data.rust_1t.view_of(), enc, corpora[ci]) is .Some(ri) {
+                    let sp = fmt_speedup(ratio_100(data.blood_1t[bi].mib_100, data.rust_1t[ri].mib_100))
+                    write_line("| `${enc}` | `${corpora[ci]}` | ${fmt_fixed1(data.rust_1t[ri].mib_100)} MiB/s | ${fmt_fixed1(data.blood_1t[bi].mib_100)} MiB/s | ${sp} |")?
+                }
+            }
+        }
+        if find_mt(data.blood_mt.view_of(), enc) is .Some(bi) {
+            if find_mt(data.rust_mt.view_of(), enc) is .Some(ri) {
+                let sp = fmt_speedup(ratio_100(data.blood_mt[bi].mib_100, data.rust_mt[ri].mib_100))
+                write_line("| `${enc}` | ${data.threads}T batch | ${fmt_fixed1(data.rust_mt[ri].mib_100)} MiB/s | ${fmt_fixed1(data.blood_mt[bi].mib_100)} MiB/s | ${sp} |")?
+            }
+        }
+    }
+    write_line("")?
+
+    write_line("### Native bloodtok vs Hugging Face `tokenizers 1.0.0`")?
+    write_line("")?
+    write_line("| Encoding | Workload | tokenizers | bloodtok | Speedup |")?
+    write_line("|---|---|---:|---:|---:|")?
+    for ei in 0u64..hf_encs.len() {
+        let enc = hf_encs[ei]
+        if find_load(data.blood_loads.view_of(), enc) is .Some(bi) {
+            if find_load(data.rust_loads.view_of(), enc) is .Some(ri) {
+                let sp = fmt_speedup(ratio_100(data.rust_loads[ri].ms_100, data.blood_loads[bi].ms_100))
+                write_line("| `${enc}` | Load | ${fmt_fixed1(data.rust_loads[ri].ms_100)} ms | ${fmt_fixed1(data.blood_loads[bi].ms_100)} ms | ${sp} |")?
+            }
+        }
+        for ci in 0u64..corpora.len() {
+            if find_1t(data.blood_1t.view_of(), enc, corpora[ci]) is .Some(bi) {
+                if find_1t(data.rust_1t.view_of(), enc, corpora[ci]) is .Some(ri) {
+                    let sp = fmt_speedup(ratio_100(data.blood_1t[bi].mib_100, data.rust_1t[ri].mib_100))
+                    write_line("| `${enc}` | `${corpora[ci]}` | ${fmt_fixed1(data.rust_1t[ri].mib_100)} MiB/s | ${fmt_fixed1(data.blood_1t[bi].mib_100)} MiB/s | ${sp} |")?
+                }
+            }
+        }
+        if find_mt(data.blood_mt.view_of(), enc) is .Some(bi) {
+            if find_mt(data.rust_mt.view_of(), enc) is .Some(ri) {
+                let sp = fmt_speedup(ratio_100(data.blood_mt[bi].mib_100, data.rust_mt[ri].mib_100))
+                write_line("| `${enc}` | ${data.threads}T batch | ${fmt_fixed1(data.rust_mt[ri].mib_100)} MiB/s | ${fmt_fixed1(data.blood_mt[bi].mib_100)} MiB/s | ${sp} |")?
+            }
+        }
+    }
+}
+
+pub fn run_chart(results_path: str, out_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let raw: str = std.sys.Fs.read_text(results_path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: failed to read results file: $results_path")
+            return 1u8
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("error: invalid UTF-8 in results file: $results_path")
+            return 1u8
+        }
+    }
+    let data = parse_results(raw)
+    if !verify_parity(data) {
+        return 1u8
+    }
+
+    let dark_svg: str = render_svg(data, dark_theme())
+    let light_svg: str = render_svg(data, light_theme())
+
+    std.sys.Fs.write("$out_dir/benchmarks-dark.svg", std.bytes.of_str(dark_svg)) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: failed to write $out_dir/benchmarks-dark.svg")
+            return 1u8
+        }
+    }
+    std.sys.Fs.write("$out_dir/benchmarks-light.svg", std.bytes.of_str(light_svg)) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: failed to write $out_dir/benchmarks-light.svg")
+            return 1u8
+        }
+    }
+
+    print_markdown_tables(data) catch {
+        std.sys.IoError { .. } => return 1u8
+    }
+    0u8
+}

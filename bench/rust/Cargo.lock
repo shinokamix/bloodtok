@@ -132,6 +132,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "bloodtok-bench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tiktoken-rs",
+ "tokenizers",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "bstr"
 version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -740,20 +754,6 @@ dependencies = [
  "rdst",
  "tempfile",
  "xxhash-rust",
-]
-
-[[package]]
-name = "bloodtok-bench"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "rayon",
- "serde",
- "serde_json",
- "sha2",
- "tiktoken-rs",
- "tokenizers",
- "unicode-normalization",
 ]
 
 [[package]]
