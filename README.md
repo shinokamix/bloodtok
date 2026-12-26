@@ -169,7 +169,7 @@ Independent Rust parity check against `tiktoken-rs` and Hugging Face `tokenizers
 (cd bench/rust && cargo run --release --bin reference)
 ```
 
-Build the Python native library from source (requires [Blood](https://github.com/anomalyco/blood) `v0.0.19+` and Clang/LLVM 20+):
+Build the Python native library from source (requires [Blood](https://github.com/anomalyco/blood) `v0.0.24+` and Clang/LLVM 20+):
 
 ```bash
 blood build bloodtok_ffi --emit cdylib --opt 3 --lto full -o libbloodtok.so

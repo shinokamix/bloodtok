@@ -5,7 +5,7 @@ inputs:
   blood-version:
     description: Blood release version (without leading v)
     required: false
-    default: "0.0.19"
+    default: "0.0.24"
 
 runs:
   using: composite

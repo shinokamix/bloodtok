@@ -1,3 +1,4 @@
-Workspace {
+заупWorkspace {
     members: [".", "python/ffi", "bench/blood"]
+    toolchain: "0.0.24"
 }
