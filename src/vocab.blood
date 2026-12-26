@@ -1,5 +1,5 @@
 /// Both file formats use the same byte vocabulary and token ID index.
-namespace pulse
+namespace bloodtok
 
 priv const NO_RANK: u32 = 0xFFFF_FFFFu32
 priv const EMPTY_SLOT: u32 = 0xFFFF_FFFFu32

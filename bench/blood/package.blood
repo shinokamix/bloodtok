@@ -1,10 +1,10 @@
 Package {
-    name: "pulse_bench"
+    name: "bloodtok_bench"
     src: "src"
-    entry: "pulse_bench.main"
+    entry: "bloodtok_bench.main"
     deps: [
         Dep {
-            name: "pulse"
+            name: "bloodtok"
             source: .Path { path: "../.." }
             caps: [.Fs, .Scheduler]
         }

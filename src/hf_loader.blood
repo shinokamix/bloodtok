@@ -1,5 +1,5 @@
 /// Read the byte vocabulary and special tokens from a Hugging Face tokenizer.json file.
-namespace pulse
+namespace bloodtok
 
 /// Builds the inverse GPT-2 `bytes_to_unicode()` lookup table: `cp (0..=0x143) -> byte (0..=255)`, or `0xFFFF` if invalid.
 priv fn make_byte_level_inv() -> [u16; 324] {

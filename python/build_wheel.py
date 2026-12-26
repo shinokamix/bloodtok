@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a self-contained PEP 427 platform wheel bundling libpulse.so / libpulse.dylib."""
+"""Build a self-contained PEP 427 platform wheel bundling libbloodtok.so / libbloodtok.dylib."""
 
 import argparse
 import base64
@@ -23,29 +23,30 @@ def sha256_b64(data: bytes) -> str:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--lib", required=True, help="Path to libpulse.so or libpulse.dylib")
+    ap.add_argument("--lib", required=True, help="Path to libbloodtok.so or libbloodtok.dylib")
     ap.add_argument("--version", default=None, help="Package version (defaults to python/pyproject.toml)")
     ap.add_argument("--plat", required=True, help="Wheel platform tag, e.g. manylinux_2_34_x86_64")
     ap.add_argument("--out", default="dist", help="Output directory")
     args = ap.parse_args()
 
     meta = read_pyproject_meta()
+    pkg = meta["name"]
     ver = (args.version or meta["version"]).lstrip("v")
     os.makedirs(args.out, exist_ok=True)
     lib_name = os.path.basename(args.lib)
-    dist_info = f"pulse_tok-{ver}.dist-info"
-    whl_name = f"pulse_tok-{ver}-py3-none-{args.plat}.whl"
+    dist_info = f"{pkg}-{ver}.dist-info"
+    whl_name = f"{pkg}-{ver}-py3-none-{args.plat}.whl"
     whl_path = os.path.join(args.out, whl_name)
 
     readme = (ROOT / "README.md").read_bytes()
     license_txt = (ROOT / "LICENSE").read_bytes()
-    init_py = (ROOT / "python" / "pulse_tok" / "__init__.py").read_bytes()
-    py_typed = (ROOT / "python" / "pulse_tok" / "py.typed").read_bytes()
+    init_py = (ROOT / "python" / pkg / "__init__.py").read_bytes()
+    py_typed = (ROOT / "python" / pkg / "py.typed").read_bytes()
     lib_bytes = Path(args.lib).read_bytes()
 
     metadata = (
         f"Metadata-Version: 2.1\n"
-        f"Name: {meta['name']}\n"
+        f"Name: {pkg}\n"
         f"Version: {ver}\n"
         f"Summary: {meta['description']}\n"
         f"License: {meta['license']}\n"
@@ -55,15 +56,15 @@ def main():
 
     wheel_meta = (
         f"Wheel-Version: 1.0\n"
-        f"Generator: pulse-build-wheel\n"
+        f"Generator: bloodtok-build-wheel\n"
         f"Root-Is-Purelib: false\n"
         f"Tag: py3-none-{args.plat}\n"
     ).encode("utf-8")
 
     entries = [
-        ("pulse_tok/__init__.py", init_py, 0o644),
-        ("pulse_tok/py.typed", py_typed, 0o644),
-        (f"pulse_tok/{lib_name}", lib_bytes, 0o755),
+        (f"{pkg}/__init__.py", init_py, 0o644),
+        (f"{pkg}/py.typed", py_typed, 0o644),
+        (f"{pkg}/{lib_name}", lib_bytes, 0o755),
         (f"{dist_info}/METADATA", metadata, 0o644),
         (f"{dist_info}/WHEEL", wheel_meta, 0o644),
         (f"{dist_info}/LICENSE", license_txt, 0o644),

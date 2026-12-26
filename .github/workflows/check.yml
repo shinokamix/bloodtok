@@ -21,7 +21,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: data
-          key: pulse-data-${{ hashFiles('scripts/prepare.sh') }}
+          key: bloodtok-data-${{ hashFiles('scripts/prepare.sh') }}
       - name: Test the core against pinned data
         run: |
           scripts/prepare.sh
@@ -32,7 +32,7 @@ jobs:
           blood test --release
       - name: Check Python bindings
         run: |
-          blood build pulse_ffi --emit cdylib --opt 3 -o libpulse.so
+          blood build bloodtok_ffi --emit cdylib --opt 3 -o libbloodtok.so
           PYTHONPATH=python python3 python/test.py
 
   references:
@@ -46,7 +46,7 @@ jobs:
             data
             bench/rust/target
             ~/.cargo/registry
-          key: pulse-ref-${{ hashFiles('scripts/prepare.sh', 'bench/rust/Cargo.lock') }}
+          key: bloodtok-ref-${{ hashFiles('scripts/prepare.sh', 'bench/rust/Cargo.lock') }}
       - name: Recompute expectations with tiktoken-rs and Hugging Face tokenizers
         run: |
           scripts/prepare.sh

@@ -1,5 +1,5 @@
 /// Reusable encoding over a read-only vocabulary.
-namespace pulse
+namespace bloodtok
 
 priv const MIN_CACHE_BYTES: u64 = 4096u64
 

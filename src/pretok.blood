@@ -1,6 +1,6 @@
 /// SIMD-accelerated (`std.simd.u8x32`) zero-allocation finite-state pre-tokenizers
 /// for OpenAI (r50k, p50k, cl100k, o200k) and Hugging Face BPE (GPT-2, Qwen 2/2.5).
-namespace pulse
+namespace bloodtok
 
 @derive(Copy, Eq, Show)
 pub enum PreTokKind {

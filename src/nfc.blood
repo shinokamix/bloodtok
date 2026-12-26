@@ -1,5 +1,5 @@
 /// Canonical decomposition, stable combining-class order and blocked composition.
-namespace pulse
+namespace bloodtok
 
 priv fn nfc_lookup(table: [u64], key: u64, bits: u64) -> u64 {
     let lo = 0u64

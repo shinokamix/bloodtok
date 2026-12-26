@@ -1,5 +1,5 @@
 /// Public API parity with tiktoken and Hugging Face. Reference data lives in tests/.
-namespace pulse
+namespace bloodtok
 
 @derive(std.Json)
 priv struct Example {
@@ -427,7 +427,7 @@ test "Unicode 16 NFC conformance" {
     }
 }
 
-/// Project Unicode general categories onto Pulse's seven pre-tokenization classes.
+/// Project Unicode general categories onto bloodtok's seven pre-tokenization classes.
 priv fn expected_category(kind: str, cp: u64) -> u8 {
     if kind.starts_with("Z") || (cp >= 9u64 && cp <= 13u64) || cp == 133u64 {
         return CAT_SPACE

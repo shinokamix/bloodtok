@@ -1,4 +1,4 @@
-namespace pulse
+namespace bloodtok
 
 /// Queue only explicit pairs. The position in merges determines priority.
 priv fn hf_priority(pair_priority: Map<u64, u32>, left: u32, right: u32) -> u32 {

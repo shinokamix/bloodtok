@@ -51,7 +51,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: data
-          key: pulse-data-${{ hashFiles('scripts/prepare.sh') }}
+          key: bloodtok-data-${{ hashFiles('scripts/prepare.sh') }}
 
       - name: Verify (check, lint, test)
         run: |
@@ -73,18 +73,18 @@ jobs:
             fi
             VER_ARG="--version $TAG_VER"
           fi
-          blood build pulse_ffi --emit cdylib --opt 3 --lto full -o "libpulse.${{ matrix.lib_ext }}"
+          blood build bloodtok_ffi --emit cdylib --opt 3 --lto full -o "libbloodtok.${{ matrix.lib_ext }}"
 
           if [ "${{ runner.os }}" = "macOS" ]; then
-            vtool -show-build libpulse.dylib
-            vtool -show-build libpulse.dylib | grep -q "minos 13\.0"
+            vtool -show-build libbloodtok.dylib
+            vtool -show-build libbloodtok.dylib | grep -q "minos 13\.0"
           else
-            readelf -d libpulse.so | grep NEEDED
+            readelf -d libbloodtok.so | grep NEEDED
           fi
 
           PLAT="${{ matrix.wheel_plat }}"
           if [ "$PLAT" = "auto" ]; then
-            MAX_GLIBC="$(objdump -T libpulse.so | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sed 's/GLIBC_//' | sort -V | tail -n1)"
+            MAX_GLIBC="$(objdump -T libbloodtok.so | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sed 's/GLIBC_//' | sort -V | tail -n1)"
             MAJ="$(echo "$MAX_GLIBC" | cut -d. -f1)"
             MIN="$(echo "$MAX_GLIBC" | cut -d. -f2)"
             PLAT="manylinux_${MAJ}_${MIN}_${{ matrix.arch }}"
@@ -93,7 +93,7 @@ jobs:
 
           mkdir -p wheels
           python3 python/build_wheel.py \
-            --lib "libpulse.${{ matrix.lib_ext }}" \
+            --lib "libbloodtok.${{ matrix.lib_ext }}" \
             $VER_ARG \
             --plat "$PLAT" \
             --out wheels
@@ -101,7 +101,7 @@ jobs:
       - name: Check the installed wheel
         run: |
           python3 -m venv /tmp/smoke-venv
-          /tmp/smoke-venv/bin/pip install wheels/pulse_tok-*.whl
+          /tmp/smoke-venv/bin/pip install wheels/bloodtok-*.whl
           /tmp/smoke-venv/bin/python -I python/test.py
 
       - name: Upload Python wheels

@@ -1,11 +1,11 @@
-"""Integration checks for the pulse_tok Python bindings."""
+"""Integration checks for the bloodtok Python bindings."""
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import tempfile
 import unittest
 
-import pulse_tok
+import bloodtok
 
 ROOT = Path(__file__).resolve().parents[1]
 TESTS = ROOT / "tests"
@@ -18,11 +18,11 @@ class PythonBindings(unittest.TestCase):
         texts = [case["text"] for case in CASES]
         ids = [case["ids"] for case in CASES]
         loaders = [
-            ("r50k_base", lambda: pulse_tok.from_tiktoken_file(TESTS / "mini.tiktoken", "r50k_base")),
-            ("hf_auto", lambda: pulse_tok.from_hf_json(TESTS / "mini.json")),
+            ("r50k_base", lambda: bloodtok.from_tiktoken_file(TESTS / "mini.tiktoken", "r50k_base")),
+            ("hf_auto", lambda: bloodtok.from_hf_json(TESTS / "mini.json")),
         ]
         with self.assertRaises(ValueError):
-            pulse_tok.from_tiktoken_file(TESTS / "mini.tiktoken", "unknown_encoding")
+            bloodtok.from_tiktoken_file(TESTS / "mini.tiktoken", "unknown_encoding")
         for label, load in loaders:
             with self.subTest(label=label):
                 enc = load()
@@ -53,7 +53,7 @@ class PythonBindings(unittest.TestCase):
                     self.assertEqual(enc.decode([97, 98]), "ab")
 
     def test_buffers_and_shared_vocab(self):
-        enc = pulse_tok.from_tiktoken_file(TESTS / "mini.tiktoken", "cl100k_base")
+        enc = bloodtok.from_tiktoken_file(TESTS / "mini.tiktoken", "cl100k_base")
         prefix = "<|fim_prefix|>"
         self.assertEqual(
             enc.encode(prefix + EOT, allowed_special={prefix}, disallowed_special=()),
@@ -66,7 +66,7 @@ class PythonBindings(unittest.TestCase):
         self.assertEqual(enc.encode_ordinary_bytes(memoryview(bytearray(b"a_b_c"))[::2]), list(b"abc"))
         self.assertEqual(enc.decode(second), "z" * 20000)
 
-        with pulse_tok.from_hf_json(TESTS / "mini.json") as tmp_enc:
+        with bloodtok.from_hf_json(TESTS / "mini.json") as tmp_enc:
             self.assertEqual(tmp_enc.encode_ordinary("aabaa"), [256, 98, 256])
             with ThreadPoolExecutor(max_workers=2) as pool:
                 self.assertEqual(list(pool.map(tmp_enc.encode_ordinary, ["aabaa", "aabaa"])), [[256, 98, 256]] * 2)
@@ -93,7 +93,7 @@ class PythonBindings(unittest.TestCase):
             with self.subTest(model=idx), tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / "tokenizer.json"
                 path.write_text(model["source"], encoding="utf-8")
-                enc = pulse_tok.from_hf_json(path)
+                enc = bloodtok.from_hf_json(path)
                 for case in model["examples"]:
                     text = case["text"]
                     ids = case["ids"]

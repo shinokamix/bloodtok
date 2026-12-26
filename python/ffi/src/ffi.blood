@@ -1,4 +1,4 @@
-/// Internal zero-`unsafe`, thread-safe C ABI bridge for `python/pulse_tok` (`libpulse.so` / `libpulse.dylib`).
+/// Internal zero-`unsafe`, thread-safe C ABI bridge for `python/bloodtok` (`libbloodtok.so` / `libbloodtok.dylib`).
 ///
 /// Split into immutable shared `Vocab` handles and per-thread `Encoder` handles.
 /// Status codes:
@@ -8,7 +8,7 @@
 ///   -3 = INVALID_ARG       -8 = INVALID_RANK
 ///   -4 = UNKNOWN_TOKEN     -9 = UNKNOWN_ENCODING
 ///   -5 = BUSY             -10 = ALLOC_FAILED
-namespace pulse_ffi
+namespace bloodtok_ffi
 
 priv const STATUS_OK: i32 = 0i32
 priv const STATUS_INVALID_HANDLE: i32 = -1i32
@@ -22,18 +22,18 @@ priv const STATUS_INVALID_RANK: i32 = -8i32
 priv const STATUS_UNKNOWN_ENCODING: i32 = -9i32
 priv const STATUS_ALLOC_FAILED: i32 = -10i32
 
-priv linear struct PulseVocab {
-    tok: std.sync.Shared<pulse.Tokenizer>
+priv linear struct VocabHandle {
+    tok: std.sync.Shared<bloodtok.Tokenizer>
 }
 
-priv linear struct PulseEncoder {
-    tok: std.sync.Shared<pulse.Tokenizer>
-    scratch: pulse.Scratch
+priv linear struct EncoderHandle {
+    tok: std.sync.Shared<bloodtok.Tokenizer>
+    scratch: bloodtok.Scratch
     out_ids: Vec<u32>
     out_bytes: std.bytes.Bytes
 }
 
-priv fn load_error_status(err: pulse.LoadError) -> i32 {
+priv fn load_error_status(err: bloodtok.LoadError) -> i32 {
     match err {
         .BadFormat => STATUS_BAD_FORMAT,
         .InvalidBase64 => STATUS_INVALID_BASE64,
@@ -42,32 +42,32 @@ priv fn load_error_status(err: pulse.LoadError) -> i32 {
     }
 }
 
-priv fn lease_vocab(vocab: u64) -> std.hot.BoxClaim<(std.hot.BoxLease<PulseVocab>, PulseVocab)> {
-    let key = std.hot.box_key<PulseVocab>()
+priv fn lease_vocab(vocab: u64) -> std.hot.BoxClaim<(std.hot.BoxLease<VocabHandle>, VocabHandle)> {
+    let key = std.hot.box_key<VocabHandle>()
     for _ in 0u64..1_000_000u64 {
-        match std.hot.try_box_lease<PulseVocab>(vocab, key) {
+        match std.hot.try_box_lease<VocabHandle>(vocab, key) {
             .Busy => continue,
             other => return move other,
         }
     }
-    std.hot.try_box_lease<PulseVocab>(vocab, key)
+    std.hot.try_box_lease<VocabHandle>(vocab, key)
 }
 
 priv fn with_encoder(
     enc: u64,
-    f: |pulse.Tokenizer, mut pulse.Scratch, mut Vec<u32>, mut std.bytes.Bytes| -> i32 from { f },
+    f: |bloodtok.Tokenizer, mut bloodtok.Scratch, mut Vec<u32>, mut std.bytes.Bytes| -> i32 from { f },
 ) -> i32 {
     if enc == 0u64 {
         return STATUS_INVALID_HANDLE
     }
-    let key = std.hot.box_key<PulseEncoder>()
-    match std.hot.try_box_lease<PulseEncoder>(enc, key) {
+    let key = std.hot.box_key<EncoderHandle>()
+    match std.hot.try_box_lease<EncoderHandle>(enc, key) {
         .Claimed { value: (lease, e) } => {
-            let PulseEncoder { tok, scratch, out_ids, out_bytes } = move e
-            let status = std.sync.Shared.with<pulse.Tokenizer, i32>(tok) { t =>
+            let EncoderHandle { tok, scratch, out_ids, out_bytes } = move e
+            let status = std.sync.Shared.with<bloodtok.Tokenizer, i32>(tok) { t =>
                 f(t, mut scratch, mut out_ids, mut out_bytes)
             }
-            std.hot.box_restore<PulseEncoder>(move lease, PulseEncoder {
+            std.hot.box_restore<EncoderHandle>(move lease, EncoderHandle {
                 tok: move tok
                 scratch: move scratch
                 out_ids: move out_ids
@@ -92,48 +92,48 @@ priv fn copy_slice<T: std.Copy>(src: [T], mut dst: [T], mut out_len: [u64]) -> i
 }
 
 /// Format 0 = tiktoken (requires UTF-8 `encoding`), format 1 = Hugging Face JSON (`encoding` ignored).
-@export("pulse_vocab_load")
-pub fn pulse_vocab_load(data: [u8], encoding: [u8], format: u32, mut out_handle: [u64]) -> i32 {
+@export("bloodtok_vocab_load")
+pub fn bloodtok_vocab_load(data: [u8], encoding: [u8], format: u32, mut out_handle: [u64]) -> i32 {
     if out_handle.len < 1u64 || format > 1u32 {
         return STATUS_INVALID_ARG
     }
     out_handle[0u64] = 0u64
-    let tok: pulse.Tokenizer = if format == 1u32 {
-        pulse.load_hf_json_bytes(data) catch {
+    let tok: bloodtok.Tokenizer = if format == 1u32 {
+        bloodtok.load_hf_json_bytes(data) catch {
             err => return load_error_status(err)
         }
     } else {
         let name = std.text.from_utf8_slice(encoding) catch {
             std.Malformed { .. } => return STATUS_UNKNOWN_ENCODING
         }
-        pulse.load_tiktoken(data, name) catch {
+        bloodtok.load_tiktoken(data, name) catch {
             err => return load_error_status(err)
         }
     }
-    let shared = std.sync.Shared.new<pulse.Tokenizer>(move tok)
-    match std.hot.try_box_new_shared<PulseVocab>(PulseVocab { tok: move shared }) {
+    let shared = std.sync.Shared.new<bloodtok.Tokenizer>(move tok)
+    match std.hot.try_box_new_shared<VocabHandle>(VocabHandle { tok: move shared }) {
         .Ok(handle) => {
             out_handle[0u64] = handle
             STATUS_OK
         }
         .Err(v) => {
-            let PulseVocab { tok: t } = move v
-            std.sync.Shared.release<pulse.Tokenizer>(move t)
+            let VocabHandle { tok: t } = move v
+            std.sync.Shared.release<bloodtok.Tokenizer>(move t)
             STATUS_ALLOC_FAILED
         }
     }
 }
 
-@export("pulse_vocab_free")
-pub fn pulse_vocab_free(vocab: u64) -> i32 {
+@export("bloodtok_vocab_free")
+pub fn bloodtok_vocab_free(vocab: u64) -> i32 {
     if vocab == 0u64 {
         return STATUS_OK
     }
     match lease_vocab(vocab) {
         .Claimed { value: (lease, v) } => {
-            std.hot.box_retire<PulseVocab>(move lease)
-            let PulseVocab { tok } = move v
-            std.sync.Shared.release<pulse.Tokenizer>(move tok)
+            std.hot.box_retire<VocabHandle>(move lease)
+            let VocabHandle { tok } = move v
+            std.sync.Shared.release<bloodtok.Tokenizer>(move tok)
             STATUS_OK
         }
         .Busy => STATUS_BUSY,
@@ -141,15 +141,15 @@ pub fn pulse_vocab_free(vocab: u64) -> i32 {
     }
 }
 
-@export("pulse_vocab_n_vocab")
-pub fn pulse_vocab_n_vocab(vocab: u64) -> i64 {
+@export("bloodtok_vocab_n_vocab")
+pub fn bloodtok_vocab_n_vocab(vocab: u64) -> i64 {
     if vocab == 0u64 {
         return STATUS_INVALID_HANDLE.to_i64()
     }
     match lease_vocab(vocab) {
         .Claimed { value: (lease, v) } => {
-            let n = std.sync.Shared.with<pulse.Tokenizer, i64>(v.tok) { tok => tok.n_vocab().to_i64() }
-            std.hot.box_restore<PulseVocab>(move lease, move v)
+            let n = std.sync.Shared.with<bloodtok.Tokenizer, i64>(v.tok) { tok => tok.n_vocab().to_i64() }
+            std.hot.box_restore<VocabHandle>(move lease, move v)
             n
         }
         .Busy => STATUS_BUSY.to_i64(),
@@ -157,15 +157,15 @@ pub fn pulse_vocab_n_vocab(vocab: u64) -> i64 {
     }
 }
 
-@export("pulse_vocab_added_count")
-pub fn pulse_vocab_added_count(vocab: u64) -> i64 {
+@export("bloodtok_vocab_added_count")
+pub fn bloodtok_vocab_added_count(vocab: u64) -> i64 {
     if vocab == 0u64 {
         return STATUS_INVALID_HANDLE.to_i64()
     }
     match lease_vocab(vocab) {
         .Claimed { value: (lease, v) } => {
-            let n = std.sync.Shared.with<pulse.Tokenizer, i64>(v.tok) { tok => tok.added_tokens().len.to_i64() }
-            std.hot.box_restore<PulseVocab>(move lease, move v)
+            let n = std.sync.Shared.with<bloodtok.Tokenizer, i64>(v.tok) { tok => tok.added_tokens().len.to_i64() }
+            std.hot.box_restore<VocabHandle>(move lease, move v)
             n
         }
         .Busy => STATUS_BUSY.to_i64(),
@@ -173,8 +173,8 @@ pub fn pulse_vocab_added_count(vocab: u64) -> i64 {
     }
 }
 
-@export("pulse_vocab_added_token")
-pub fn pulse_vocab_added_token(
+@export("bloodtok_vocab_added_token")
+pub fn bloodtok_vocab_added_token(
     vocab: u64,
     index: u64,
     mut dst: [u8],
@@ -191,7 +191,7 @@ pub fn pulse_vocab_added_token(
     }
     match lease_vocab(vocab) {
         .Claimed { value: (lease, v) } => {
-            let status = std.sync.Shared.with<pulse.Tokenizer, i32>(v.tok) { tok =>
+            let status = std.sync.Shared.with<bloodtok.Tokenizer, i32>(v.tok) { tok =>
                 let added = tok.added_tokens()
                 if index >= added.len {
                     out_len[0u64] = 0u64
@@ -203,7 +203,7 @@ pub fn pulse_vocab_added_token(
                 out_special[0u64] = if item.special { 1u32 } else { 0u32 }
                 copy_slice<u8>(raw, mut dst, mut out_len)
             }
-            std.hot.box_restore<PulseVocab>(move lease, move v)
+            std.hot.box_restore<VocabHandle>(move lease, move v)
             status
         }
         .Busy => STATUS_BUSY,
@@ -214,8 +214,8 @@ pub fn pulse_vocab_added_token(
     }
 }
 
-@export("pulse_encoder_new")
-pub fn pulse_encoder_new(vocab: u64, mut out_handle: [u64]) -> i32 {
+@export("bloodtok_encoder_new")
+pub fn bloodtok_encoder_new(vocab: u64, mut out_handle: [u64]) -> i32 {
     if out_handle.len < 1u64 {
         return STATUS_INVALID_ARG
     }
@@ -225,22 +225,22 @@ pub fn pulse_encoder_new(vocab: u64, mut out_handle: [u64]) -> i32 {
     }
     match lease_vocab(vocab) {
         .Claimed { value: (lease, v) } => {
-            let shared = std.sync.Shared.share<pulse.Tokenizer>(v.tok)
-            std.hot.box_restore<PulseVocab>(move lease, move v)
-            let enc = PulseEncoder {
+            let shared = std.sync.Shared.share<bloodtok.Tokenizer>(v.tok)
+            std.hot.box_restore<VocabHandle>(move lease, move v)
+            let enc = EncoderHandle {
                 tok: move shared
-                scratch: pulse.Scratch.new(true)
+                scratch: bloodtok.Scratch.new(true)
                 out_ids: Vec.with_capacity<u32>(4096u64)
                 out_bytes: std.bytes.Bytes.new()
             }
-            match std.hot.try_box_new_shared<PulseEncoder>(move enc) {
+            match std.hot.try_box_new_shared<EncoderHandle>(move enc) {
                 .Ok(handle) => {
                     out_handle[0u64] = handle
                     STATUS_OK
                 }
                 .Err(e) => {
-                    let PulseEncoder { tok: t, .. } = move e
-                    std.sync.Shared.release<pulse.Tokenizer>(move t)
+                    let EncoderHandle { tok: t, .. } = move e
+                    std.sync.Shared.release<bloodtok.Tokenizer>(move t)
                     STATUS_ALLOC_FAILED
                 }
             }
@@ -250,17 +250,17 @@ pub fn pulse_encoder_new(vocab: u64, mut out_handle: [u64]) -> i32 {
     }
 }
 
-@export("pulse_encoder_free")
-pub fn pulse_encoder_free(enc: u64) -> i32 {
+@export("bloodtok_encoder_free")
+pub fn bloodtok_encoder_free(enc: u64) -> i32 {
     if enc == 0u64 {
         return STATUS_OK
     }
-    let key = std.hot.box_key<PulseEncoder>()
-    match std.hot.try_box_lease<PulseEncoder>(enc, key) {
+    let key = std.hot.box_key<EncoderHandle>()
+    match std.hot.try_box_lease<EncoderHandle>(enc, key) {
         .Claimed { value: (lease, e) } => {
-            std.hot.box_retire<PulseEncoder>(move lease)
-            let PulseEncoder { tok, .. } = move e
-            std.sync.Shared.release<pulse.Tokenizer>(move tok)
+            std.hot.box_retire<EncoderHandle>(move lease)
+            let EncoderHandle { tok, .. } = move e
+            std.sync.Shared.release<bloodtok.Tokenizer>(move tok)
             STATUS_OK
         }
         .Busy => STATUS_BUSY,
@@ -268,21 +268,21 @@ pub fn pulse_encoder_free(enc: u64) -> i32 {
     }
 }
 
-@export("pulse_encoder_clear_cache")
-pub fn pulse_encoder_clear_cache(enc: u64) -> i32 {
+@export("bloodtok_encoder_clear_cache")
+pub fn bloodtok_encoder_clear_cache(enc: u64) -> i32 {
     with_encoder(enc) { _, mut scratch, _, _ =>
         scratch.clear_cache()
         STATUS_OK
     }
 }
 
-@export("pulse_encoder_encode")
-pub fn pulse_encoder_encode(enc: u64, text: [u8], mode: u32, mut dst: [u32], mut out_len: [u64]) -> i32 {
+@export("bloodtok_encoder_encode")
+pub fn bloodtok_encoder_encode(enc: u64, text: [u8], mode: u32, mut dst: [u32], mut out_len: [u64]) -> i32 {
     if out_len.len < 1u64 || mode > 1u32 {
         return STATUS_INVALID_ARG
     }
     out_len[0u64] = 0u64
-    let policy: pulse.EncodeMode = if mode == 1u32 { .WithSpecial } else { .Ordinary }
+    let policy: bloodtok.EncodeMode = if mode == 1u32 { .WithSpecial } else { .Ordinary }
     with_encoder(enc) { tok, mut scratch, mut out_ids, _ =>
         out_ids.clear()
         tok.encode_with(text, mut scratch, mut out_ids, policy)
@@ -290,8 +290,8 @@ pub fn pulse_encoder_encode(enc: u64, text: [u8], mode: u32, mut dst: [u32], mut
     }
 }
 
-@export("pulse_encoder_copy_last_tokens")
-pub fn pulse_encoder_copy_last_tokens(enc: u64, mut dst: [u32], mut out_len: [u64]) -> i32 {
+@export("bloodtok_encoder_copy_last_tokens")
+pub fn bloodtok_encoder_copy_last_tokens(enc: u64, mut dst: [u32], mut out_len: [u64]) -> i32 {
     if out_len.len < 1u64 {
         return STATUS_INVALID_ARG
     }
@@ -301,8 +301,8 @@ pub fn pulse_encoder_copy_last_tokens(enc: u64, mut dst: [u32], mut out_len: [u6
     }
 }
 
-@export("pulse_encoder_count")
-pub fn pulse_encoder_count(enc: u64, text: [u8], mut out_len: [u64]) -> i32 {
+@export("bloodtok_encoder_count")
+pub fn bloodtok_encoder_count(enc: u64, text: [u8], mut out_len: [u64]) -> i32 {
     if out_len.len < 1u64 {
         return STATUS_INVALID_ARG
     }
@@ -315,17 +315,17 @@ pub fn pulse_encoder_count(enc: u64, text: [u8], mut out_len: [u64]) -> i32 {
     }
 }
 
-@export("pulse_encoder_decode")
-pub fn pulse_encoder_decode(enc: u64, tokens: [u32], mut dst: [u8], mut out_len: [u64]) -> i32 {
+@export("bloodtok_encoder_decode")
+pub fn bloodtok_encoder_decode(enc: u64, tokens: [u32], mut dst: [u8], mut out_len: [u64]) -> i32 {
     if out_len.len < 1u64 {
         return STATUS_INVALID_ARG
     }
     out_len[0u64] = 0u64
     with_encoder(enc) { tok, _, _, mut out_bytes =>
         out_bytes.clear()
-        let res: Result<(), pulse.UnknownToken> = try tok.decode_bytes_into(tokens, mut out_bytes)
+        let res: Result<(), bloodtok.UnknownToken> = try tok.decode_bytes_into(tokens, mut out_bytes)
         match res {
-            .Err(pulse.UnknownToken { id }) => {
+            .Err(bloodtok.UnknownToken { id }) => {
                 out_bytes.clear()
                 out_len[0u64] = id.to_u64()
                 STATUS_UNKNOWN_TOKEN
@@ -335,8 +335,8 @@ pub fn pulse_encoder_decode(enc: u64, tokens: [u32], mut dst: [u8], mut out_len:
     }
 }
 
-@export("pulse_encoder_copy_last_bytes")
-pub fn pulse_encoder_copy_last_bytes(enc: u64, mut dst: [u8], mut out_len: [u64]) -> i32 {
+@export("bloodtok_encoder_copy_last_bytes")
+pub fn bloodtok_encoder_copy_last_bytes(enc: u64, mut dst: [u8], mut out_len: [u64]) -> i32 {
     if out_len.len < 1u64 {
         return STATUS_INVALID_ARG
     }

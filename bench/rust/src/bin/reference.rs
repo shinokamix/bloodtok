@@ -1,5 +1,5 @@
 //! Verify or regenerate `tests/*.json` against independent Rust
-//! implementations (`tiktoken-rs` and Hugging Face `tokenizers`). Never imports Pulse.
+//! implementations (`tiktoken-rs` and Hugging Face `tokenizers`). Never imports bloodtok.
 //!
 //! Usage:
 //!   cargo run --release --bin reference           # verify checked-in fixtures

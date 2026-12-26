@@ -2,10 +2,10 @@
 .blood/
 
 # Compiled shared libraries & build outputs
-libpulse.so
-libpulse.dylib
-python/pulse_tok/libpulse.so
-python/pulse_tok/libpulse.dylib
+libbloodtok.so
+libbloodtok.dylib
+python/bloodtok/libbloodtok.so
+python/bloodtok/libbloodtok.dylib
 dist/
 wheels/
 build/

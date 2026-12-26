@@ -1,7 +1,7 @@
-"""Thread-safe, drop-in Python bindings for `pulse` (pure-Blood, zero-unsafe BPE tokenizer).
+"""Thread-safe, drop-in Python bindings for `bloodtok` (pure-Blood, zero-unsafe BPE tokenizer).
 
 Usage:
-    import pulse_tok as tiktoken
+    import bloodtok as tiktoken
     enc = tiktoken.encoding_for_model("gpt-4o")
     ids = enc.encode("hello world")
     assert enc.decode(ids) == "hello world"
@@ -91,24 +91,24 @@ _MODEL_PREFIX_TO_ENCODING = (
 
 
 def _find_library() -> str:
-    env = os.environ.get("PULSE_LIB_PATH")
+    env = os.environ.get("BLOODTOK_LIB_PATH")
     if env and os.path.exists(env):
         return env
     here = os.path.dirname(os.path.abspath(__file__))
     repo_root = os.path.dirname(os.path.dirname(here))
     candidates = [
-        os.path.join(here, "libpulse.so"),
-        os.path.join(here, "libpulse.dylib"),
-        os.path.join(repo_root, "libpulse.so"),
-        os.path.join(repo_root, "libpulse.dylib"),
+        os.path.join(here, "libbloodtok.so"),
+        os.path.join(here, "libbloodtok.dylib"),
+        os.path.join(repo_root, "libbloodtok.so"),
+        os.path.join(repo_root, "libbloodtok.dylib"),
     ]
     for path in candidates:
         if os.path.exists(path):
             return path
     raise FileNotFoundError(
-        "Could not locate bundled libpulse.so / libpulse.dylib. "
+        "Could not locate bundled libbloodtok.so / libbloodtok.dylib. "
         "Install a platform wheel from GitHub Releases or build with: "
-        "blood build pulse_ffi --emit cdylib --opt 3 --lto full -o libpulse.so"
+        "blood build bloodtok_ffi --emit cdylib --opt 3 --lto full -o libbloodtok.so"
     )
 
 
@@ -122,19 +122,19 @@ def _load_cdll() -> ctypes.CDLL:
         ctypes.c_int32, ctypes.c_int64, ctypes.c_void_p, ctypes.c_char_p,
     )
     sigs = (
-        ("pulse_vocab_load", [vp, sz, cp, sz, u32, u64_p, sz], i32),
-        ("pulse_vocab_free", [u64], i32),
-        ("pulse_vocab_n_vocab", [u64], i64),
-        ("pulse_vocab_added_count", [u64], i64),
-        ("pulse_vocab_added_token", [u64, u64, u8_p, sz, u64_p, sz, u32_p, sz, u32_p, sz], i32),
-        ("pulse_encoder_new", [u64, u64_p, sz], i32),
-        ("pulse_encoder_free", [u64], i32),
-        ("pulse_encoder_clear_cache", [u64], i32),
-        ("pulse_encoder_encode", [u64, vp, sz, u32, u32_p, sz, u64_p, sz], i32),
-        ("pulse_encoder_copy_last_tokens", [u64, u32_p, sz, u64_p, sz], i32),
-        ("pulse_encoder_count", [u64, vp, sz, u64_p, sz], i32),
-        ("pulse_encoder_decode", [u64, u32_p, sz, u8_p, sz, u64_p, sz], i32),
-        ("pulse_encoder_copy_last_bytes", [u64, u8_p, sz, u64_p, sz], i32),
+        ("bloodtok_vocab_load", [vp, sz, cp, sz, u32, u64_p, sz], i32),
+        ("bloodtok_vocab_free", [u64], i32),
+        ("bloodtok_vocab_n_vocab", [u64], i64),
+        ("bloodtok_vocab_added_count", [u64], i64),
+        ("bloodtok_vocab_added_token", [u64, u64, u8_p, sz, u64_p, sz, u32_p, sz, u32_p, sz], i32),
+        ("bloodtok_encoder_new", [u64, u64_p, sz], i32),
+        ("bloodtok_encoder_free", [u64], i32),
+        ("bloodtok_encoder_clear_cache", [u64], i32),
+        ("bloodtok_encoder_encode", [u64, vp, sz, u32, u32_p, sz, u64_p, sz], i32),
+        ("bloodtok_encoder_copy_last_tokens", [u64, u32_p, sz, u64_p, sz], i32),
+        ("bloodtok_encoder_count", [u64, vp, sz, u64_p, sz], i32),
+        ("bloodtok_encoder_decode", [u64, u32_p, sz, u8_p, sz, u64_p, sz], i32),
+        ("bloodtok_encoder_copy_last_bytes", [u64, u8_p, sz, u64_p, sz], i32),
     )
     for name, argtypes, restype in sigs:
         fn = getattr(lib, name)
@@ -177,21 +177,21 @@ def _check_status(status: int, op: str) -> None:
     if status == _STATUS_OK:
         return
     if status == _STATUS_INVALID_HANDLE:
-        raise RuntimeError(f"{op}: invalid or freed pulse handle")
+        raise RuntimeError(f"{op}: invalid or freed bloodtok handle")
     if status == _STATUS_BUSY:
-        raise RuntimeError(f"{op}: pulse handle is busy on another thread")
+        raise RuntimeError(f"{op}: bloodtok handle is busy on another thread")
     if status == _STATUS_INVALID_ARG:
         raise ValueError(f"{op}: invalid FFI argument")
     if status == _STATUS_ALLOC_FAILED:
-        raise MemoryError(f"{op}: failed to allocate pulse handle")
+        raise MemoryError(f"{op}: failed to allocate bloodtok handle")
     raise RuntimeError(f"{op}: unexpected FFI status {status}")
 
 
 def _read_added_tokens(vocab_handle: int) -> Tuple[Dict[str, int], Dict[str, int]]:
     lib = _lib()
-    count = int(lib.pulse_vocab_added_count(vocab_handle))
+    count = int(lib.bloodtok_vocab_added_count(vocab_handle))
     if count < 0:
-        raise RuntimeError("pulse_vocab_added_count: invalid pulse vocab handle")
+        raise RuntimeError("bloodtok_vocab_added_count: invalid bloodtok vocab handle")
     specials: Dict[str, int] = {}
     ordinary: Dict[str, int] = {}
     cap = 128
@@ -200,16 +200,16 @@ def _read_added_tokens(vocab_handle: int) -> Tuple[Dict[str, int], Dict[str, int
     out_id = (ctypes.c_uint32 * 1)()
     out_special = (ctypes.c_uint32 * 1)()
     for idx in range(count):
-        st = lib.pulse_vocab_added_token(
+        st = lib.bloodtok_vocab_added_token(
             vocab_handle, idx, buf, cap, out_len, 1, out_id, 1, out_special, 1
         )
         if st == _STATUS_BUFFER_TOO_SMALL:
             cap = max(int(out_len[0]), cap * 2)
             buf = (ctypes.c_uint8 * cap)()
-            st = lib.pulse_vocab_added_token(
+            st = lib.bloodtok_vocab_added_token(
                 vocab_handle, idx, buf, cap, out_len, 1, out_id, 1, out_special, 1
             )
-        _check_status(st, "pulse_vocab_added_token")
+        _check_status(st, "bloodtok_vocab_added_token")
         text = bytes(memoryview(buf)[: int(out_len[0])]).decode("utf-8")
         if out_special[0]:
             specials[text] = int(out_id[0])
@@ -225,8 +225,8 @@ class _ThreadEncoder:
 
     def __init__(self, vocab_handle: int, cache_gen: int):
         out_handle = (ctypes.c_uint64 * 1)()
-        st = _lib().pulse_encoder_new(vocab_handle, out_handle, 1)
-        _check_status(st, "pulse_encoder_new")
+        st = _lib().bloodtok_encoder_new(vocab_handle, out_handle, 1)
+        _check_status(st, "bloodtok_encoder_new")
         self.handle = int(out_handle[0])
         self.cache_gen = cache_gen
         self.tok_cap = 4096
@@ -240,7 +240,7 @@ class _ThreadEncoder:
         if h:
             self.handle = 0
             try:
-                _lib().pulse_encoder_free(h)
+                _lib().bloodtok_encoder_free(h)
             except Exception:
                 pass
 
@@ -258,7 +258,7 @@ class _ThreadEncoder:
 
 
 class Encoding:
-    """Thread-safe, drop-in tiktoken-compatible Encoding backed by Blood's `libpulse.so`.
+    """Thread-safe, drop-in tiktoken-compatible Encoding backed by Blood's `libbloodtok.so`.
 
     Shares one immutable Blood vocabulary across all threads while giving each thread
     its own lock-free Blood encoder handle and output buffers.
@@ -272,9 +272,9 @@ class Encoding:
         self._local = threading.local()
         self._cache_gen = 0
         self._lock = threading.Lock()
-        self._n_vocab = int(_lib().pulse_vocab_n_vocab(vocab_handle))
+        self._n_vocab = int(_lib().bloodtok_vocab_n_vocab(vocab_handle))
         if self._n_vocab < 0:
-            raise RuntimeError("Invalid pulse vocabulary handle")
+            raise RuntimeError("Invalid bloodtok vocabulary handle")
         specials, ordinary = _read_added_tokens(vocab_handle)
         self._special_tokens: Dict[str, int] = specials
         self._ordinary_added: Dict[str, int] = ordinary
@@ -289,12 +289,12 @@ class Encoding:
             h_enc = enc.handle
             if h_enc:
                 enc.handle = 0
-                _lib().pulse_encoder_free(h_enc)
+                _lib().bloodtok_encoder_free(h_enc)
         with self._lock:
             h = self._vocab_handle
             if h:
                 self._vocab_handle = 0
-                _lib().pulse_vocab_free(h)
+                _lib().bloodtok_vocab_free(h)
 
     def __enter__(self) -> "Encoding":
         return self
@@ -307,7 +307,7 @@ class Encoding:
         if h:
             self._vocab_handle = 0
             try:
-                _lib().pulse_vocab_free(h)
+                _lib().bloodtok_vocab_free(h)
             except Exception:
                 pass
 
@@ -330,8 +330,8 @@ class Encoding:
             gen = self._cache_gen
         enc: Optional[_ThreadEncoder] = getattr(self._local, "enc", None)
         if enc is not None:
-            st = _lib().pulse_encoder_clear_cache(enc.handle)
-            _check_status(st, "pulse_encoder_clear_cache")
+            st = _lib().bloodtok_encoder_clear_cache(enc.handle)
+            _check_status(st, "bloodtok_encoder_clear_cache")
             enc.cache_gen = gen
 
     def _encoder(self) -> _ThreadEncoder:
@@ -352,12 +352,12 @@ class Encoding:
                 h_enc = enc.handle
                 if h_enc:
                     enc.handle = 0
-                    _lib().pulse_encoder_free(h_enc)
+                    _lib().bloodtok_encoder_free(h_enc)
             raise RuntimeError("Encoding has been closed")
         assert enc is not None
         if enc.cache_gen != gen:
-            st = _lib().pulse_encoder_clear_cache(enc.handle)
-            _check_status(st, "pulse_encoder_clear_cache")
+            st = _lib().bloodtok_encoder_clear_cache(enc.handle)
+            _check_status(st, "bloodtok_encoder_clear_cache")
             enc.cache_gen = gen
         return enc
 
@@ -373,14 +373,14 @@ class Encoding:
     def _encode_raw(self, enc: _ThreadEncoder, raw: Union[bytes, bytearray, memoryview], with_special: bool) -> int:
         lib = _lib()
         ptr, length, _keep = _bytes_ptr(raw)
-        st = lib.pulse_encoder_encode(
+        st = lib.bloodtok_encoder_encode(
             enc.handle, ptr, length, 1 if with_special else 0, enc.tok_buf, enc.tok_cap, enc.out_len, 1
         )
         if st == _STATUS_BUFFER_TOO_SMALL:
             needed = int(enc.out_len[0])
             enc.ensure_tok_buf(needed)
-            st = lib.pulse_encoder_copy_last_tokens(enc.handle, enc.tok_buf, enc.tok_cap, enc.out_len, 1)
-        _check_status(st, "pulse_encoder_encode")
+            st = lib.bloodtok_encoder_copy_last_tokens(enc.handle, enc.tok_buf, enc.tok_cap, enc.out_len, 1)
+        _check_status(st, "bloodtok_encoder_encode")
         return int(enc.out_len[0])
 
     def encode_ordinary(self, text: str) -> List[int]:
@@ -405,8 +405,8 @@ class Encoding:
     def count_ordinary_bytes(self, raw: Union[bytes, bytearray, memoryview]) -> int:
         enc = self._encoder()
         ptr, length, _keep = _bytes_ptr(raw)
-        st = _lib().pulse_encoder_count(enc.handle, ptr, length, enc.out_len, 1)
-        _check_status(st, "pulse_encoder_count")
+        st = _lib().bloodtok_encoder_count(enc.handle, ptr, length, enc.out_len, 1)
+        _check_status(st, "bloodtok_encoder_count")
         return int(enc.out_len[0])
 
     def encode(
@@ -492,14 +492,14 @@ class Encoding:
                 raise ValueError(f"Token ID out of uint32 range: {t}")
         arr = (ctypes.c_uint32 * n_toks)(*tok_list)
         lib = _lib()
-        st = lib.pulse_encoder_decode(enc.handle, arr, n_toks, enc.byte_buf, enc.byte_cap, enc.out_len, 1)
+        st = lib.bloodtok_encoder_decode(enc.handle, arr, n_toks, enc.byte_buf, enc.byte_cap, enc.out_len, 1)
         if st == _STATUS_BUFFER_TOO_SMALL:
             needed = int(enc.out_len[0])
             enc.ensure_byte_buf(needed)
-            st = lib.pulse_encoder_copy_last_bytes(enc.handle, enc.byte_buf, enc.byte_cap, enc.out_len, 1)
+            st = lib.bloodtok_encoder_copy_last_bytes(enc.handle, enc.byte_buf, enc.byte_cap, enc.out_len, 1)
         if st == _STATUS_UNKNOWN_TOKEN:
             raise KeyError(f"Invalid token for decoding: {enc.out_len[0]}")
-        _check_status(st, "pulse_encoder_decode")
+        _check_status(st, "bloodtok_encoder_decode")
         n = int(enc.out_len[0])
         return bytes(memoryview(enc.byte_buf)[:n])
 
@@ -546,7 +546,7 @@ def _download_verified(url: str, expected_sha256: str, dest: str) -> None:
 def _load_vocab(data: bytes, name: str, *, hf_json: bool) -> int:
     encoding = b"" if hf_json else name.encode("utf-8")
     out_handle = (ctypes.c_uint64 * 1)()
-    st = _lib().pulse_vocab_load(
+    st = _lib().bloodtok_vocab_load(
         data, len(data), encoding, len(encoding), 1 if hf_json else 0, out_handle, 1
     )
     if st != _STATUS_OK:
@@ -578,7 +578,7 @@ def get_encoding(name: str, cache_dir: Optional[str] = None) -> Encoding:
     local_vocab = os.path.join(os.path.dirname(os.path.dirname(here)), "data", "vocabs", vocab_file)
     if os.path.exists(local_vocab):
         return from_tiktoken_file(local_vocab, name)
-    cdir = cache_dir or os.path.join(os.path.expanduser("~"), ".cache", "pulse_tok")
+    cdir = cache_dir or os.path.join(os.path.expanduser("~"), ".cache", "bloodtok")
     cached = os.path.join(cdir, vocab_file)
     if not os.path.exists(cached):
         _download_verified(url, expected_sha, cached)

@@ -1,32 +1,32 @@
-# pulse
+# bloodtok
 
 Fast, zero-`unsafe` Byte-Level [BPE](https://en.wikipedia.org/wiki/Byte_pair_encoding) tokenizer written in [Blood](https://github.com/anomalyco/blood), with drop-in Python bindings.
 
 Compatible with OpenAI `tiktoken` (`cl100k_base`, `o200k_base`, `r50k_base`, `p50k_base`, `p50k_edit`) and Hugging Face Byte-Level BPE `tokenizer.json` (`gpt2`, `qwen2.5`).
 
 ```python
-import pulse_tok
+import bloodtok
 
-enc = pulse_tok.encoding_for_model("gpt-4o")
+enc = bloodtok.encoding_for_model("gpt-4o")
 assert enc.decode(enc.encode("hello world")) == "hello world"
 ```
 
 ## Performance
 
-On `cl100k_base`, pulse reached 9.6× the throughput of `tiktoken-rs` on code and 6.8× on a 16-thread multilingual batch.
+On `cl100k_base`, bloodtok reached 9.6× the throughput of `tiktoken-rs` on code and 6.8× on a 16-thread multilingual batch.
 
-![pulse benchmarks](bench/benchmarks.svg)
+![bloodtok benchmarks](bench/benchmarks.svg)
 
 Median of five runs on a Ryzen 7 7735HS (Linux x86-64) using four 5 MiB [tokbench corpora](https://huggingface.co/datasets/huggingface/tokbench-corpora) and a 20 MiB batch of 1,000 documents. Token counts and FNV-1a checksums matched across all 20 native workloads.
 
 <details>
 <summary>Full results and Python benchmarks</summary>
 
-The native benchmarks use Blood with `--opt 3 --lto full` and Rust with `--release` and fat LTO. Hugging Face uses `encode_into` for single texts and the faster of its batch API and Rayon for batches. Pulse reads vocabularies from disk. `tiktoken-rs` embeds them.
+The native benchmarks use Blood with `--opt 3 --lto full` and Rust with `--release` and fat LTO. Hugging Face uses `encode_into` for single texts and the faster of its batch API and Rayon for batches. bloodtok reads vocabularies from disk. `tiktoken-rs` embeds them.
 
-### Native Pulse vs `tiktoken-rs 0.12.1`
+### Native bloodtok vs `tiktoken-rs 0.12.1`
 
-| Encoding | Workload | tiktoken-rs | pulse | Speedup |
+| Encoding | Workload | tiktoken-rs | bloodtok | Speedup |
 |---|---|---:|---:|---:|
 | `cl100k_base` | Load | 43.0 ms | 9.1 ms | 4.7× |
 | `cl100k_base` | `english.txt` | 21.8 MiB/s | 186.2 MiB/s | 8.5× |
@@ -41,11 +41,11 @@ The native benchmarks use Blood with `--opt 3 --lto full` and Rust with `--relea
 | `o200k_base` | `chinese.txt` | 14.1 MiB/s | 21.0 MiB/s | 1.5× |
 | `o200k_base` | 16T batch | 109.1 MiB/s | 463.9 MiB/s | 4.3× |
 
-### Native Pulse vs Hugging Face `tokenizers 1.0.0`
+### Native bloodtok vs Hugging Face `tokenizers 1.0.0`
 
 These measurements predate explicit HF merge validation and NFC support. Re-run the benchmarks for the current implementation.
 
-| Encoding | Workload | HF v1.0 | pulse | Speedup |
+| Encoding | Workload | HF v1.0 | bloodtok | Speedup |
 |---|---|---:|---:|---:|
 | `gpt2` | Load | 102.8 ms | 6.7 ms | 15.3× |
 | `gpt2` | `english.txt` | 273.1 MiB/s | 217.3 MiB/s | 0.80× |
@@ -62,7 +62,7 @@ These measurements predate explicit HF merge validation and NFC support. Re-run 
 
 ### Python bindings vs `tiktoken 0.14.0`
 
-| Encoding | Corpus | tiktoken list | pulse list | pulse array |
+| Encoding | Corpus | tiktoken list | bloodtok list | bloodtok array |
 |---|---|---:|---:|---:|
 | `cl100k_base` | `english.txt` | 16.0 MiB/s | 64.4 MiB/s | 99.9 MiB/s |
 | `cl100k_base` | `agentic-swe.txt` | 12.6 MiB/s | 67.8 MiB/s | 141.2 MiB/s |
@@ -77,24 +77,26 @@ These measurements predate explicit HF merge validation and NFC support. Re-run 
 scripts/prepare.sh
 blood test --release
 (cd bench/rust && cargo run --release --bin bench)
-blood run --release pulse_bench.main -- single -e cl100k_base data/vocabs/cl100k_base.tiktoken data/corpora/english.txt 5 --cold
-blood run --release pulse_bench.main -- batch -e cl100k_base data/vocabs/cl100k_base.tiktoken data/corpora/batch_1000.jsonl 5
+blood run --release bloodtok_bench.main -- single -e cl100k_base data/vocabs/cl100k_base.tiktoken data/corpora/english.txt 5 --cold
+blood run --release bloodtok_bench.main -- batch -e cl100k_base data/vocabs/cl100k_base.tiktoken data/corpora/batch_1000.jsonl 5
 ```
 
 ## Installation
 
 ### Python
 
-[Prebuilt wheels](https://github.com/shinokamix/pulse/releases) include the native library for Linux x86-64, Linux ARM64, and macOS Apple Silicon (macOS 13+):
+Prebuilt wheels include the native library for Linux x86-64, Linux ARM64, and macOS Apple Silicon (macOS 13+):
 
 ```bash
-pip install <wheel-url-from-releases>
+pip install bloodtok
 ```
+
+Wheels are also attached to [GitHub Releases](https://github.com/shinokamix/bloodtok/releases).
 
 ### Blood package
 
 ```bash
-blood pkg add github:shinokamix/pulse --branch=main
+blood pkg add github:shinokamix/bloodtok --branch=main
 ```
 
 ### Build from source
@@ -102,7 +104,7 @@ blood pkg add github:shinokamix/pulse --branch=main
 Requires [Blood](https://github.com/anomalyco/blood) `v0.0.19+` and Clang/LLVM 20+:
 
 ```bash
-blood build pulse_ffi --emit cdylib --opt 3 --lto full -o libpulse.so
+blood build bloodtok_ffi --emit cdylib --opt 3 --lto full -o libbloodtok.so
 PYTHONPATH=python python3 python/test.py
 ```
 
@@ -111,10 +113,10 @@ PYTHONPATH=python python3 python/test.py
 ### Python
 
 ```python
-import pulse_tok
+import bloodtok
 
 # OpenAI encodings (.tiktoken, SHA-256 verified & cached)
-enc = pulse_tok.get_encoding("o200k_base")
+enc = bloodtok.get_encoding("o200k_base")
 ids = enc.encode("Hello, world!")                 # raises ValueError on disallowed special tokens
 ids = enc.encode("a<|endoftext|>b", allowed_special="all")
 text = enc.decode(ids)
@@ -124,7 +126,7 @@ arr = enc.encode_ordinary_array(b"Hello, world!")
 count = enc.count_ordinary("Hello, world!")
 
 # Hugging Face tokenizer.json (profile auto-detected)
-qwen = pulse_tok.from_hf_json("qwen25_tokenizer.json")
+qwen = bloodtok.from_hf_json("qwen25_tokenizer.json")
 ids = qwen.encode_ordinary("Привет, мир!")
 ```
 
@@ -159,7 +161,7 @@ All core tests live in `src/test.blood` and run offline with Blood alone. Use `b
 
 The suite includes selected [OpenAI tiktoken 0.14.0 cases](https://github.com/openai/tiktoken/blob/0.14.0/tests/test_encoding.py) for whitespace, special tokens, repeated input and incomplete UTF-8. Run `blood test -k Unicode` to check all [NFC normalization vectors](https://www.unicode.org/Public/16.0.0/ucd/NormalizationTest.txt) and [general categories](https://www.unicode.org/Public/18.0.0/ucd/extracted/DerivedGeneralCategory.txt). NFC uses Unicode 16.0 and pre-tokenization uses Unicode 18.0.
 
-The independent reference check runs in Rust against `tiktoken-rs` and Hugging Face `tokenizers` without loading Pulse. It runs weekly, on manual runs and before releases.
+The independent reference check runs in Rust against `tiktoken-rs` and Hugging Face `tokenizers` without loading bloodtok. It runs weekly, on manual runs and before releases.
 
 ```bash
 (cd bench/rust && cargo run --release --bin reference)

@@ -1,10 +1,10 @@
 Package {
-    name: "pulse_ffi"
+    name: "bloodtok_ffi"
     src: "src"
-    ffi: Ffi { symbols: ["pulse_*"] }
+    ffi: Ffi { symbols: ["bloodtok_*"] }
     deps: [
         Dep {
-            name: "pulse"
+            name: "bloodtok"
             source: .Path { path: "../.." }
         }
     ]

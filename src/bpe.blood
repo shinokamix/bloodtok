@@ -1,5 +1,5 @@
 /// Byte-pair merging and per-encoder buffers.
-namespace pulse
+namespace bloodtok
 
 priv const CACHE_SIZE: u64 = 4096u64
 priv const CACHE_MASK: u64 = CACHE_SIZE - 1u64

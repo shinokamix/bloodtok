@@ -1,5 +1,5 @@
 /// Collect pre-token boundaries in blocks and probe four short pieces at once.
-namespace pulse
+namespace bloodtok
 
 @inline(never)
 @overflow(wrap)

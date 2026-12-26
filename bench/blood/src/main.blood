@@ -1,12 +1,12 @@
-/// Native Blood benchmark runner for comparing Pulse against `bench/rust/`.
+/// Native Blood benchmark runner for comparing bloodtok against `bench/rust/`.
 /// Usage (from repository root):
-///   blood run --release pulse_bench.main -- single [-e <encoding>] <vocab_path> <corpus_path> [iters] [--uncached] [--cold]
-///   blood run --release pulse_bench.main -- batch  [-e <encoding>] <vocab_path> <jsonl_path> [iters]
-namespace pulse_bench
+///   blood run --release bloodtok_bench.main -- single [-e <encoding>] <vocab_path> <corpus_path> [iters] [--uncached] [--cold]
+///   blood run --release bloodtok_bench.main -- batch  [-e <encoding>] <vocab_path> <jsonl_path> [iters]
+namespace bloodtok_bench
 
 priv const USAGE: str = "usage:
-  pulse_bench single [-e <encoding>] <vocab_path> <corpus_path> [iters] [--uncached] [--cold]
-  pulse_bench batch  [-e <encoding>] <vocab_path> <jsonl_path> [iters]"
+  bloodtok_bench single [-e <encoding>] <vocab_path> <corpus_path> [iters] [--uncached] [--cold]
+  bloodtok_bench batch  [-e <encoding>] <vocab_path> <jsonl_path> [iters]"
 
 priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(s)?
@@ -44,28 +44,28 @@ priv fn fnv1a_tokens(ids: [u32]) -> u64 {
     fnv1a_tokens_step(0xCBF2_9CE4_8422_2325u64, ids)
 }
 
-priv fn load_bench_vocab(vocab_path: str, enc_opt: Option<str>) -> Option<pulse.Tokenizer> needs { std.sys.Fs, std.sys.Stdio } {
-    let tok: pulse.Tokenizer = match enc_opt {
-        .Some(enc_name) => pulse.load_tiktoken_file(vocab_path, enc_name) catch {
+priv fn load_bench_vocab(vocab_path: str, enc_opt: Option<str>) -> Option<bloodtok.Tokenizer> needs { std.sys.Fs, std.sys.Stdio } {
+    let tok: bloodtok.Tokenizer = match enc_opt {
+        .Some(enc_name) => bloodtok.load_tiktoken_file(vocab_path, enc_name) catch {
             std.sys.IoError { .. } => {
                 std.sys.Stdio.eprintln("error: failed to read vocab file: $vocab_path")
                 return .None
             }
-            pulse.LoadError.UnknownEncoding => {
+            bloodtok.LoadError.UnknownEncoding => {
                 std.sys.Stdio.eprintln("error: unknown tiktoken encoding: $enc_name")
                 return .None
             }
-            pulse.LoadError.BadFormat | pulse.LoadError.InvalidBase64 | pulse.LoadError.InvalidRank => {
+            bloodtok.LoadError.BadFormat | bloodtok.LoadError.InvalidBase64 | bloodtok.LoadError.InvalidRank => {
                 std.sys.Stdio.eprintln("error: failed to parse tiktoken file: $vocab_path")
                 return .None
             }
         }
-        .None => pulse.load_hf_json_file(vocab_path) catch {
+        .None => bloodtok.load_hf_json_file(vocab_path) catch {
             std.sys.IoError { .. } => {
                 std.sys.Stdio.eprintln("error: failed to read vocab file: $vocab_path")
                 return .None
             }
-            pulse.LoadError.BadFormat | pulse.LoadError.InvalidBase64 | pulse.LoadError.InvalidRank | pulse.LoadError.UnknownEncoding => {
+            bloodtok.LoadError.BadFormat | bloodtok.LoadError.InvalidBase64 | bloodtok.LoadError.InvalidRank | bloodtok.LoadError.UnknownEncoding => {
                 std.sys.Stdio.eprintln("error: failed to parse Hugging Face tokenizer.json: $vocab_path")
                 return .None
             }

@@ -1,5 +1,5 @@
 /// Unicode 16.0.0 NFC tables (verified against NormalizationTest.txt in src/test.blood).
-namespace pulse
+namespace bloodtok
 
 priv const NFC_BLOCKS: [u64; 544] = [
     9785600779887837184, 9180102296059963095, 4827858800608307218, 16717573759181586976, 33555137, 150083341385728, 18, 0,

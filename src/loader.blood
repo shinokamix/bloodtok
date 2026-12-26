@@ -1,5 +1,5 @@
 /// Vocabulary files and the in-memory `.tiktoken` parser.
-namespace pulse
+namespace bloodtok
 
 /// Maximum allowed token ID (16,777,215 -> caps decode table to 64 MiB against untrusted vocab OOM DoS).
 priv const MAX_TOKEN_ID: u64 = 16_777_215u64

@@ -1,4 +1,4 @@
-# Pulse
+# bloodtok
 
 ## Design principles
 
@@ -12,7 +12,7 @@ Design the API for current use cases. Change or remove public APIs and ABI symbo
 
 Update all affected callers, bindings, examples and tests in the same change. Remove obsolete entry points. Do not keep aliases, wrappers, fallback paths or deprecation notices for backward compatibility. Document only the current API. Skip migration guides and old-to-new comparisons.
 
-Keep the reference tests for tiktoken and Hugging Face. They check tokenization correctness independently of Pulse's API.
+Keep the reference tests for tiktoken and Hugging Face. They check tokenization correctness independently of bloodtok's API.
 
 ## Language boundaries & testing
 
