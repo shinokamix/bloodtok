@@ -19,7 +19,7 @@ On `cl100k_base`, pulse reached 9.6× the throughput of `tiktoken-rs` on code an
 
 Median of five runs on a Ryzen 7 7735HS (Linux x86-64) using four 5 MiB [tokbench corpora](https://huggingface.co/datasets/huggingface/tokbench-corpora) and a 20 MiB batch of 1,000 documents. Token counts and FNV-1a checksums matched across all 20 native workloads.
 
-WebAssembly (38 KiB gzipped) reached 136.6 MiB/s on English text with a warm cache in Node.js 26 (`cl100k_base`).
+The v0.2.0 WebAssembly build compressed to 38 KiB and reached 136.6 MiB/s on English text with a warm cache in Node.js 26 (`cl100k_base`).
 
 <details>
 <summary>Full results and Python benchmarks</summary>
@@ -118,6 +118,23 @@ blood build pulse.main --opt 3 --lto full -o pulse
 blood build pulse --emit cdylib --opt 3 --lto full --emit-header pulse.h -o libpulse.so
 blood build pulse --target wasm32-unknown-unknown --emit cdylib --opt z -o pulse.wasm
 ```
+
+### Checking a change
+
+After building the CLI and shared library, run the offline checks from the repository root.
+
+```bash
+blood test
+PYTHONPATH=python python3 tests/test_contract.py
+```
+
+Add a row to `CASES` in `tests/test_contract.py` for a new encoding example. The fixture assigns each byte its own ID and merges runs of `a`. One table checks both vocabulary formats through the CLI and Python, including batch order and counts. Use `bench/verify_parity.py` for real vocabularies after running `bench/setup_bench.py`. It compares every ID in the five OpenAI encodings with tiktoken, including gaps, and checks GPT-2 and Qwen2.5 on the four corpora.
+
+### Vocabulary and decode errors
+
+Both loaders call `Tokenizer.build` in `src/vocab.blood`. It requires all 256 single bytes, unique mergeable byte sequences and unique IDs. GPT-2 can list the same special token in both `model.vocab` and `added_tokens` when the text and ID agree.
+
+These changes apply to builds after v0.2.0. Blood callers must handle `LoadError` from `Tokenizer.build` and `UnknownToken` from `decode_bytes` and `decode`. Python raises `KeyError` for an unknown ID. The CLI exits with status 2 and writes no partial text. In C and WebAssembly, `pulse_decode` returns `-4`, leaves the destination untouched and puts the first unknown ID in `out_len[0]`. Check the status before reading the length.
 
 ## Usage
 

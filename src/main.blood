@@ -216,29 +216,23 @@ priv fn cmd_encode(enc_name: str, vocab_path: str, use_special: bool, text_opt: 
 
 priv fn cmd_decode(enc_name: str, vocab_path: str, raw_ids: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let .Some(tok) = load_or_err(vocab_path, enc_name) else { return 1u8 }
-    let ids: Vec<u32> = []
-    let bytes: [u8] = raw_ids
-    let i: u64 = 0u64
-    let n: u64 = bytes.len
-    while i < n {
-        while i < n && (bytes[i] < '0' || bytes[i] > '9') {
-            i += 1u64
+    let bytes: [u8] = std.bytes.trim_ascii(raw_ids)
+    if bytes.len == 0u64 {
+        eprintln_safe("error: expected a list of token IDs")
+        return 2u8
+    }
+    let input: str = if bytes[0u64] == '[' { raw_ids.clone() } else { "[$raw_ids]" }
+    let ids: Vec<u32> = std.json.decode<Vec<u32>>(input) catch {
+        std.json.Bad { .. } => {
+            eprintln_safe("error: expected a JSON array or comma-separated unsigned token IDs")
+            return 2u8
         }
-        if i >= n {
-            break
-        }
-        let val: u64 = 0u64
-        while i < n && bytes[i] >= '0' && bytes[i] <= '9' {
-            if val > MAX_TOKEN_ID / 10u64 + 1u64 {
-                eprintln_safe("error: token id out of range")
-                return 2u8
-            }
-            val = val * 10u64 + (bytes[i] - '0').to_u64()
-            i += 1u64
-        }
-        ids.push(val.to_u32())
     }
     let decoded: str = tok.decode(ids.view_of()) catch {
+        UnknownToken { id } => {
+            eprintln_safe("error: unknown token ID $id")
+            return 2u8
+        }
         std.Malformed { .. } => {
             eprintln_safe("error: decoded bytes are not valid UTF-8")
             return 1u8

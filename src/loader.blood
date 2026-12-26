@@ -142,7 +142,7 @@ pub fn load_tiktoken_bytes(
         }
     }
 
-    Tokenizer.build(kind, move pool, move entry_off, move entry_len, move entry_rank, move specials)
+    Tokenizer.build(kind, move pool, move entry_off, move entry_len, move entry_rank, move specials)?
 }
 
 /// Effectful loader reading a `.tiktoken` file from `std.sys.Fs` (mockable with `provide { std.sys.MemFs }`).

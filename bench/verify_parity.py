@@ -1,11 +1,5 @@
 #!/usr/bin/env python3
-"""Exhaustive parity & safety verification:
-1. Edge cases (o200k Lo+Lu, combining marks, contractions, whitespace, special tokens, malformed UTF-8).
-2. Python API contract (allowed_special / disallowed_special ValueError, subset filtering,
-   thread-safety across concurrent worker threads, bytearray/memoryview input, array('I') non-aliasing).
-3. Full 200k o200k_base vocabulary stress check (every valid UTF-8 token in o200k_base!).
-4. Full 84 MB parity across 4 encodings x 4 official 5 MB huggingface/tokbench-corpora fixtures.
-"""
+"""Compare Pulse with tiktoken and HF on real vocabularies and tokbench corpora."""
 
 import os
 import sys
@@ -99,32 +93,46 @@ def verify_python_contract():
     print("[Python API contract + 8-thread stress] PASS")
 
 
-def verify_o200k_full_vocab():
-    tt = tiktoken.get_encoding("o200k_base")
-    pt = pulse_tok.from_tiktoken_file(os.path.join(VOCAB_DIR, "o200k_base.tiktoken"), "o200k_base")
-    mismatches = 0
-    checked = 0
-    # Test all 199,998 mergeable tokens in o200k_base that are valid UTF-8!
-    for tid in range(199998):
-        raw = tt.decode_single_token_bytes(tid)
+def verify_vocabulary(pt, tt):
+    """Check all IDs, including reserved gaps, special tokens and incomplete UTF-8."""
+    assert pt.n_vocab == tt.n_vocab
+    gaps = 0
+    for tid in range(tt.n_vocab):
         try:
-            s = raw.decode("utf-8")
+            raw = tt.decode_single_token_bytes(tid)
+        except KeyError:
+            gaps += 1
+            try:
+                pt.decode_bytes([tid])
+            except KeyError:
+                continue
+            raise AssertionError(f"{tt.name} accepted reserved ID {tid}")
+        assert pt.decode_bytes([tid]) == raw, f"{tt.name} decoded ID {tid} incorrectly"
+        try:
+            text = raw.decode("utf-8")
         except UnicodeDecodeError:
             continue
-        checked += 1
-        exp = tt.encode_ordinary(s)
-        got = pt.encode_ordinary(s)
-        if got != exp:
-            mismatches += 1
-            if mismatches <= 5:
-                print(f"  o200k vocab mismatch tid={tid} {s!r}: exp={exp} vs got={got}")
-    assert mismatches == 0, f"o200k full vocab had {mismatches} mismatches!"
-    print(f"[o200k_base full vocabulary ({checked:,} valid UTF-8 tokens)] PASS 100%")
+        assert pt.encode_ordinary(text) == tt.encode_ordinary(text), f"{tt.name} ID {tid}: {text!r}"
+    print(f"[{tt.name}] checked {tt.n_vocab:,} IDs including {gaps} gaps")
+
+
+def verify_corpora(pt, reference, corpora):
+    for filename, text in corpora.items():
+        expected = reference(text)
+        actual = pt.encode_ordinary(text)
+        if actual == expected:
+            continue
+        for index, (want, got) in enumerate(zip(expected, actual)):
+            if want != got:
+                raise AssertionError(f"{pt.name}/{filename} token {index}: expected {want}, got {got}")
+        raise AssertionError(f"{pt.name}/{filename} length: expected {len(expected)}, got {len(actual)}")
+    print(f"[{pt.name}] matched {len(corpora)} corpora")
 
 
 def main():
+    if not __debug__:
+        raise RuntimeError("Run without -O to enable reference checks")
     verify_python_contract()
-    verify_o200k_full_vocab()
 
     # Load all 4 official 5 MB tokbench-corpora fixtures
     corpus_texts = {}
@@ -133,43 +141,27 @@ def main():
             corpus_texts[c] = f.read()
 
     # OpenAI .tiktoken encodings
-    for enc_name in ("cl100k_base", "o200k_base", "r50k_base", "p50k_base"):
+    for enc_name in ("cl100k_base", "o200k_base", "r50k_base", "p50k_base", "p50k_edit"):
         tt = tiktoken.get_encoding(enc_name)
-        pt = pulse_tok.from_tiktoken_file(os.path.join(VOCAB_DIR, f"{enc_name}.tiktoken"), enc_name)
+        vocab = "p50k_base" if enc_name == "p50k_edit" else enc_name
+        pt = pulse_tok.from_tiktoken_file(os.path.join(VOCAB_DIR, f"{vocab}.tiktoken"), enc_name)
+        verify_vocabulary(pt, tt)
         for idx, text in enumerate(EDGE_CASES):
             assert pt.encode_ordinary(text) == tt.encode_ordinary(text), f"{enc_name} ordinary edge #{idx}: {text!r}"
-            assert pt.encode(text, allowed_special="all") == tt.encode(text, allowed_special="all"), (
-                f"{enc_name} special edge #{idx}: {text!r}"
-            )
+            expected = tt.encode(text, allowed_special="all")
+            assert pt.encode(text, allowed_special="all") == expected, f"{enc_name} special edge #{idx}: {text!r}"
+            assert pt.decode(expected) == text, f"{enc_name} decode edge #{idx}: {text!r}"
             assert pt.decode(pt.encode_ordinary(text)) == text
-        for c, text in corpus_texts.items():
-            exp = tt.encode_ordinary(text)
-            got = pt.encode_ordinary(text)
-            if got != exp:
-                for k, (a, b) in enumerate(zip(exp, got)):
-                    if a != b:
-                        raise AssertionError(
-                            f"{enc_name}/{c} mismatch at #{k}: exp={a} ({tt.decode([a])!r}) vs got={b} ({tt.decode([b])!r})"
-                        )
-                raise AssertionError(f"{enc_name}/{c} len mismatch: {len(exp)} vs {len(got)}")
-        print(f"[tiktoken {enc_name:12s}] {len(EDGE_CASES)*2} edge cases + 21 MB tokbench-corpora -> PASS 100%")
+        verify_corpora(pt, tt.encode_ordinary, corpus_texts)
 
     # Hugging Face tokenizer.json ByteLevel BPE encodings (gpt2 & qwen2.5)
     for hf_name, vfile in [("gpt2", "gpt2_tokenizer.json"), ("qwen2.5", "qwen25_tokenizer.json")]:
         vpath = os.path.join(VOCAB_DIR, vfile)
         hf = Tokenizer.from_file(vpath).compile()
         pt = pulse_tok.from_hf_json(vpath, hf_name)
-        for c, text in corpus_texts.items():
-            exp = list(hf.encode(text, add_special_tokens=False).ids)
-            got = pt.encode_ordinary(text)
-            if got != exp:
-                for k, (a, b) in enumerate(zip(exp, got)):
-                    if a != b:
-                        raise AssertionError(f"HF {hf_name}/{c} mismatch at #{k}: exp={a} vs got={b}")
-                raise AssertionError(f"HF {hf_name}/{c} len mismatch: {len(exp)} vs {len(got)}")
-        print(f"[HF {hf_name:16s}] 21 MB tokbench-corpora -> PASS 100%")
+        verify_corpora(pt, lambda text: list(hf.encode(text, add_special_tokens=False).ids), corpus_texts)
 
-    print("\nALL PARITY & SAFETY CHECKS PASSED 100%!")
+    print("\nAll reference comparisons passed.")
 
 
 if __name__ == "__main__":

@@ -86,42 +86,11 @@ jobs:
             --out wheels
           cp wheels/*.whl dist/
 
-      - name: Smoke-test Python wheel (load, encode, decode, thread-safety)
+      - name: Check the installed wheel and CLI
         run: |
           python3 -m venv /tmp/smoke-venv
           /tmp/smoke-venv/bin/pip install wheels/pulse_tok-*.whl
-          (cd /tmp && /tmp/smoke-venv/bin/python - <<'EOF'
-          import base64, tempfile, threading
-          import pulse_tok
-
-          # Build a minimal valid byte-level .tiktoken vocab in /tmp (offline-safe)
-          with tempfile.NamedTemporaryFile("w", suffix=".tiktoken", delete=False) as f:
-              for b in range(256):
-                  f.write(f"{base64.b64encode(bytes([b])).decode()} {b}\n")
-              f.write(f"{base64.b64encode(b'hello').decode()} 256\n")
-              vpath = f.name
-
-          enc = pulse_tok.from_tiktoken_file(vpath, "cl100k_base")
-          assert enc.encode("hello") == [256]
-          assert enc.decode([256]) == "hello"
-
-          # Verify worker-thread safety
-          errs = []
-          def worker():
-              try:
-                  assert enc.encode("hello") == [256]
-                  assert enc.decode([256]) == "hello"
-                  arr = enc.encode_ordinary_array(b"hello")
-                  assert list(arr) == [256]
-              except Exception as exc:
-                  errs.append(exc)
-          t = threading.Thread(target=worker)
-          t.start()
-          t.join()
-          assert not errs, f"Worker thread failed: {errs}"
-          print("Wheel smoke test PASS:", pulse_tok._find_library())
-          EOF
-          )
+          /tmp/smoke-venv/bin/python -I tests/test_contract.py
 
       - name: Build WebAssembly
         if: matrix.build_wasm

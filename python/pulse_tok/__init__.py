@@ -24,6 +24,7 @@ _STATUS_OK = 0
 _STATUS_INVALID_HANDLE = -1
 _STATUS_BUFFER_TOO_SMALL = -2
 _STATUS_INVALID_ARG = -3
+_STATUS_UNKNOWN_TOKEN = -4
 
 _KIND_MAP: Dict[str, int] = {
     "r50k_base": 0,
@@ -454,6 +455,8 @@ class Encoding:
                 needed = int(self._out_len[0])
                 self._ensure_byte_buf(needed)
                 st = lib.pulse_copy_last_bytes(self._handle, self._byte_buf, self._byte_cap, self._out_len, 1)
+            if st == _STATUS_UNKNOWN_TOKEN:
+                raise KeyError(f"Invalid token for decoding: {self._out_len[0]}")
             _check_status(st, "pulse_decode")
             n = int(self._out_len[0])
             return bytes(memoryview(self._byte_buf)[:n])

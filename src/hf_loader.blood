@@ -1,5 +1,4 @@
-/// Fast single-pass streaming loader for Hugging Face ByteLevel BPE `tokenizer.json`
-/// (supports GPT-2, Llama 3, Qwen 2/2.5/3, DeepSeek, GPT-OSS, etc.) with zero DOM allocation.
+/// Read the byte vocabulary and special tokens from a Hugging Face tokenizer.json file.
 namespace pulse
 
 /// Builds the inverse GPT-2 `bytes_to_unicode()` lookup table: `cp (0..=0x143) -> byte (0..=255)`, or `0xFFFF` if invalid.
@@ -255,42 +254,27 @@ priv fn bytes_eq_str(v: [u8], s: str) -> bool {
     true
 }
 
-/// Decodes a HF ByteLevel-encoded UTF-8 token string into raw bytes, appending to `pool`.
-/// Rolls back partial writes cleanly if any scalar is outside the ByteLevel bijection.
-priv fn decode_byte_level_into(utf8: [u8], mut pool: Vec<u8>) -> (u64, bool) {
-    let start_len: u64 = pool.len()
+/// Append one ByteLevel token. A malformed entry invalidates the vocabulary.
+priv fn decode_byte_level_into(utf8: [u8], mut pool: Vec<u8>) -> u16 fails { LoadError } {
+    let start: u64 = pool.len()
     let pos: u64 = 0u64
-    let n: u64 = utf8.len
-    while pos < n {
-        let (cp, clen) = decode_utf8(utf8, pos)
-        if cp >= 324u32 {
-            while pool.len() > start_len {
-                let _ = pool.pop() catch { std.NotFound { .. } => break }
-            }
-            return (0u64, false)
+    while pos < utf8.len {
+        let (cp, width) = decode_utf8(utf8, pos)
+        if cp >= 324u32 || BYTE_LEVEL_INV[cp.to_u64()] == 0xFFFFu16 {
+            fail .BadFormat
         }
-        let b: u16 = BYTE_LEVEL_INV[cp.to_u64()]
-        if b == 0xFFFFu16 {
-            while pool.len() > start_len {
-                let _ = pool.pop() catch { std.NotFound { .. } => break }
-            }
-            return (0u64, false)
-        }
-        pool.push(b.to_u8())
-        pos += clen
+        pool.push(BYTE_LEVEL_INV[cp.to_u64()].to_u8())
+        pos += width
     }
-    let blen: u64 = pool.len() - start_len
-    if blen == 0u64 || blen > 65535u64 {
-        while pool.len() > start_len {
-            let _ = pool.pop() catch { std.NotFound { .. } => break }
-        }
-        return (0u64, false)
+    let len: u64 = pool.len() - start
+    if len == 0u64 || len > 65535u64 {
+        fail .BadFormat
     }
-    (blen, true)
+    len.to_u16()
 }
 
 /// Parses `"added_tokens": [ { "id": ..., "content": ..., "special": ... }, ... ]`.
-priv fn parse_added_tokens(data: [u8], pos: u64, mut specials: Vec<SpecialToken>, mut special_ids: Set<u32>) -> u64 fails { LoadError } {
+priv fn parse_added_tokens(data: [u8], pos: u64, mut specials: Vec<SpecialToken>, mut special_ids: Map<u32, u64>) -> u64 fails { LoadError } {
     let n: u64 = data.len
     let p: u64 = skip_ws(data, pos)
     if p >= n || data[p] != '[' {
@@ -356,8 +340,11 @@ priv fn parse_added_tokens(data: [u8], pos: u64, mut specials: Vec<SpecialToken>
                 p = skip_json_value(data, p)?
             }
         }
-        if is_special && id_val != NO_RANK && !content_str.is_empty() {
-            let _ = special_ids.insert(id_val)
+        if is_special {
+            if id_val == NO_RANK || content_str.is_empty() {
+                fail .BadFormat
+            }
+            special_ids.insert(id_val, specials.len())
             specials.push(SpecialToken { text: move content_str, id: id_val })
         }
     }
@@ -373,7 +360,7 @@ pub fn load_hf_json_bytes(data: [u8], kind: PreTokKind) -> Tokenizer fails { Loa
     p += 1u64
 
     let specials: Vec<SpecialToken> = []
-    let special_ids: Set<u32> = Set.new<u32>()
+    let special_ids: Map<u32, u64> = Map.new<u32, u64>()
     let vocab_start: u64 = 0u64
     let has_vocab: bool = false
 
@@ -468,20 +455,21 @@ pub fn load_hf_json_bytes(data: [u8], kind: PreTokKind) -> Tokenizer fails { Loa
         let (tok_id, np) = parse_json_u32(data, vp + 1u64)?
         vp = np
 
-        // Skip special tokens that appear in both `vocab` and `added_tokens` (e.g. GPT-2 `<|endoftext|>`)
-        if special_ids.contains(tok_id) {
+        // GPT-2 lists the same special token once in each section.
+        if special_ids.remove(tok_id) is .Some(index) {
+            if !bytes_eq_str(key_buf.view_of(), specials[index].text) {
+                fail .InvalidRank
+            }
             continue
         }
         let off: u32 = pool.len().to_u32()
-        let (blen, ok) = decode_byte_level_into(key_buf.view_of(), mut pool)
-        if ok && blen > 0u64 {
-            entry_off.push(off)
-            entry_len.push(blen.to_u16())
-            entry_rank.push(tok_id)
-        }
+        let len: u16 = decode_byte_level_into(key_buf.view_of(), mut pool)?
+        entry_off.push(off)
+        entry_len.push(len)
+        entry_rank.push(tok_id)
     }
 
-    Tokenizer.build(kind, move pool, move entry_off, move entry_len, move entry_rank, move specials)
+    Tokenizer.build(kind, move pool, move entry_off, move entry_len, move entry_rank, move specials)?
 }
 
 /// Effectful loader reading a HF `tokenizer.json` file from `std.sys.Fs`.

@@ -13,12 +13,14 @@
 ///   -1 = INVALID_HANDLE (null, freed, or busy on another thread)
 ///   -2 = BUFFER_TOO_SMALL (`out_len[0]` holds required element capacity; call `pulse_copy_last_*`)
 ///   -3 = INVALID_ARGUMENT (e.g. `out_len.len < 1`)
+///   -4 = UNKNOWN_TOKEN (decode only, `out_len[0]` holds the first unknown ID)
 namespace pulse
 
 pub const STATUS_OK: i32 = 0i32
 pub const STATUS_INVALID_HANDLE: i32 = -1i32
 pub const STATUS_BUFFER_TOO_SMALL: i32 = -2i32
 pub const STATUS_INVALID_ARG: i32 = -3i32
+pub const STATUS_UNKNOWN_TOKEN: i32 = -4i32
 
 pub struct PulseHandle {
     pub tok: Tokenizer
@@ -236,7 +238,13 @@ pub fn pulse_decode(handle: u64, tokens: [u32], mut dst: [u8], mut out_len: [u64
         return STATUS_INVALID_HANDLE
     }
     let res: Option<i32> = std.hot.try_with_box_mut<PulseHandle, i32>(handle) { mut h =>
-        h.out_bytes = h.tok.decode_bytes(tokens)
+        h.out_bytes = h.tok.decode_bytes(tokens) catch {
+            UnknownToken { id } => {
+                h.out_bytes.clear()
+                out_len[0u64] = id.to_u64()
+                return STATUS_UNKNOWN_TOKEN
+            }
+        }
         let src: [u8] = h.out_bytes.view_of()
         let n: u64 = src.len
         out_len[0u64] = n
