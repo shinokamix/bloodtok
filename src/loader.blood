@@ -12,24 +12,24 @@ pub enum LoadError {
     UnknownEncoding
 }
 
-priv fn special_tokens_for(name: str) -> Vec<SpecialToken> {
-    let s: Vec<SpecialToken> = []
+priv fn special_tokens_for(name: str) -> Vec<AddedToken> {
+    let s: Vec<AddedToken> = []
     if name == "cl100k_base" {
-        s.push(SpecialToken { text: "<|endoftext|>", id: 100257u32 })
-        s.push(SpecialToken { text: "<|fim_prefix|>", id: 100258u32 })
-        s.push(SpecialToken { text: "<|fim_middle|>", id: 100259u32 })
-        s.push(SpecialToken { text: "<|fim_suffix|>", id: 100260u32 })
-        s.push(SpecialToken { text: "<|endofprompt|>", id: 100276u32 })
+        s.push(AddedToken { special: true, text: "<|endoftext|>", id: 100257u32 })
+        s.push(AddedToken { special: true, text: "<|fim_prefix|>", id: 100258u32 })
+        s.push(AddedToken { special: true, text: "<|fim_middle|>", id: 100259u32 })
+        s.push(AddedToken { special: true, text: "<|fim_suffix|>", id: 100260u32 })
+        s.push(AddedToken { special: true, text: "<|endofprompt|>", id: 100276u32 })
     } else if name == "o200k_base" {
-        s.push(SpecialToken { text: "<|endoftext|>", id: 199999u32 })
-        s.push(SpecialToken { text: "<|endofprompt|>", id: 200018u32 })
+        s.push(AddedToken { special: true, text: "<|endoftext|>", id: 199999u32 })
+        s.push(AddedToken { special: true, text: "<|endofprompt|>", id: 200018u32 })
     } else if name == "r50k_base" || name == "p50k_base" || name == "gpt2" {
-        s.push(SpecialToken { text: "<|endoftext|>", id: 50256u32 })
+        s.push(AddedToken { special: true, text: "<|endoftext|>", id: 50256u32 })
     } else if name == "p50k_edit" {
-        s.push(SpecialToken { text: "<|endoftext|>", id: 50256u32 })
-        s.push(SpecialToken { text: "<|fim_prefix|>", id: 50281u32 })
-        s.push(SpecialToken { text: "<|fim_middle|>", id: 50282u32 })
-        s.push(SpecialToken { text: "<|fim_suffix|>", id: 50283u32 })
+        s.push(AddedToken { special: true, text: "<|endoftext|>", id: 50256u32 })
+        s.push(AddedToken { special: true, text: "<|fim_prefix|>", id: 50281u32 })
+        s.push(AddedToken { special: true, text: "<|fim_middle|>", id: 50282u32 })
+        s.push(AddedToken { special: true, text: "<|fim_suffix|>", id: 50283u32 })
     }
     move s
 }
@@ -47,9 +47,6 @@ priv fn pretok_kind_for(name: str) -> PreTokKind fails { LoadError } {
     if name == "qwen2" || name == "qwen2.5" {
         return .Qwen2
     }
-    if name == "llama3" {
-        return .Llama3
-    }
     fail .UnknownEncoding
 }
 
@@ -57,7 +54,7 @@ priv fn pretok_kind_for(name: str) -> PreTokKind fails { LoadError } {
 pub fn load_tiktoken_bytes(
     data: [u8],
     kind: PreTokKind,
-    move specials: Vec<SpecialToken>,
+    move added: Vec<AddedToken>,
 ) -> Tokenizer fails { LoadError } {
     let n: u64 = data.len
     // Rough capacity estimates avoid repeated reallocations when loading 200k vocab.
@@ -142,7 +139,7 @@ pub fn load_tiktoken_bytes(
         }
     }
 
-    build_tokenizer(kind, move pool, move entry_off, move entry_len, move entry_rank, move specials)?
+    build_tokenizer(kind, move pool, move entry_off, move entry_len, move entry_rank, move added)?
 }
 
 priv fn load_named_vocab(data: [u8], name: str, hf_json: bool) -> Tokenizer fails { LoadError } {

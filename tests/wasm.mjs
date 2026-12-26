@@ -3,8 +3,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
+import { fileURLToPath } from "node:url";
 
-const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const wasmBytes = fs.readFileSync(path.join(root, "pulse.wasm"));
 const { instance } = await WebAssembly.instantiate(wasmBytes, {});
 const e = instance.exports;
@@ -12,7 +13,7 @@ if (typeof e.__wasm_call_ctors === "function") e.__wasm_call_ctors();
 
 console.log(`WASM size: ${(wasmBytes.length / 1024).toFixed(1)} KiB raw`);
 
-const vocabBytes = fs.readFileSync(path.join(root, "bench/vocabs/cl100k_base.tiktoken"));
+const vocabBytes = fs.readFileSync(path.join(root, "data/vocabs/cl100k_base.tiktoken"));
 const vPtr = e.blood_alloc(vocabBytes.length, 16) >>> 0;
 new Uint8Array(e.memory.buffer, vPtr, vocabBytes.length).set(vocabBytes);
 
@@ -27,7 +28,7 @@ e.blood_free(namePtr, name.length);
 if (handle === 0n) throw new Error("pulse_load returned 0");
 console.log(`Loaded cl100k_base in WASM in ${loadMs.toFixed(1)} ms`);
 
-const corpusPath = path.join(root, "bench/corpora/tokbench/english.txt");
+const corpusPath = path.join(root, "data/corpora/english.txt");
 const sampleText = fs.readFileSync(corpusPath);
 const tPtr = e.blood_alloc(sampleText.length, 16) >>> 0;
 new Uint8Array(e.memory.buffer, tPtr, sampleText.length).set(sampleText);

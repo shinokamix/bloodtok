@@ -2,29 +2,78 @@ name: Check
 
 on:
   pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+  schedule:
+    - cron: "19 3 * * 1"
 
 permissions:
   contents: read
 
 jobs:
-  contract:
-    runs-on: ubuntu-latest
+  core:
+    runs-on: ubuntu-24.04
     env:
       BLOOD_VERSION: "0.0.19"
-      BLOOD_CC: /usr/bin/clang-22
     steps:
       - uses: actions/checkout@v4
+      - name: Select LLVM
+        run: |
+          if [[ ! -x /usr/lib/llvm-22/bin/wasm-ld || ! -x /usr/lib/llvm-22/bin/clang ]]; then
+            curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor --yes -o /usr/share/keyrings/apt-llvm.gpg
+            echo "deb [signed-by=/usr/share/keyrings/apt-llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/apt-llvm-22.list
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang-22 lld-22
+          fi
+          echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
+          echo "BLOOD_CC=/usr/lib/llvm-22/bin/clang" >> "$GITHUB_ENV"
+          echo "BLOOD_WASM_LD=/usr/lib/llvm-22/bin/wasm-ld" >> "$GITHUB_ENV"
       - name: Install Blood
         run: |
           curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o /tmp/install-blood.sh
           sh /tmp/install-blood.sh --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      - name: Check the core and run the offline contract
+      - uses: actions/cache@v4
+        with:
+          path: data
+          key: pulse-data-${{ hashFiles('scripts/prepare.sh') }}
+      - name: Test the core against pinned data
         run: |
+          scripts/prepare.sh
           blood load .
           blood check
           blood lint
           blood test
+          blood test --release
+      - name: Check CLI and Python bindings
+        run: |
           blood build pulse.main --opt 3 -o pulse
           blood build pulse --emit cdylib --opt 3 -o libpulse.so
-          PYTHONPATH=python python3 tests/test_contract.py
+          [[ "$(printf 'aabaa' | ./pulse encode r50k_base tests/mini.tiktoken)" == "[256,98,256]" ]]
+          [[ "$(./pulse decode r50k_base tests/mini.tiktoken '256,98,256')" == "aabaa" ]]
+          [[ "$(printf 'aabaa' | ./pulse count r50k_base tests/mini.tiktoken)" == "3" ]]
+          ! ./pulse decode r50k_base tests/mini.tiktoken '[97,261,98]' 2>/dev/null
+          PYTHONPATH=python python3 python/test.py
+      - name: Check WebAssembly
+        run: |
+          blood build pulse --target wasm32-unknown-unknown --emit cdylib --opt z -o pulse.wasm
+          node tests/wasm.mjs
+
+  references:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            data
+            bench/rust/target
+            ~/.cargo/registry
+          key: pulse-ref-${{ hashFiles('scripts/prepare.sh', 'bench/rust/Cargo.lock') }}
+      - name: Recompute expectations with tiktoken-rs and Hugging Face tokenizers
+        run: |
+          scripts/prepare.sh
+          (cd bench/rust && cargo run --release --bin reference)

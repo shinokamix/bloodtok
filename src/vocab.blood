@@ -33,7 +33,8 @@ priv fn empty_fast15_slot() -> Fast15Slot {
     Fast15Slot { k0: 0u64, k1: 0u64, rank: NO_RANK, _pad0: 0u32, _pad1: 0u64 }
 }
 
-pub struct SpecialToken {
+pub struct AddedToken {
+    pub special: bool
     pub text: str
     pub id: u32
 }
@@ -60,9 +61,16 @@ pub struct Tokenizer {
     /// Open-addressed hash table for rare tokens of length >= 16 bytes (`bytes -> entry_idx`).
     priv slots: Vec<u32>
     priv mask: u64
-    /// Entries after the mergeable vocabulary index into `specials`. Gaps stay empty.
+    /// Entries after the mergeable vocabulary index into `added`. Gaps stay empty.
     priv id_to_entry: Vec<u32>
-    priv specials: Vec<SpecialToken>
+    priv added: Vec<AddedToken>
+    priv added_starts: [u64; 4]
+    priv has_ordinary_added: bool
+    priv hf: bool
+    priv direct_short: bool
+    priv nfc: bool
+    priv pair_priority: Map<u64, u32>
+    priv merge_ids: Vec<u32>
 }
 
 /// One past the largest token ID, including any gaps.
@@ -226,13 +234,13 @@ priv fn build_tokenizer(
     move entry_off: Vec<u32>,
     move entry_len: Vec<u16>,
     move entry_rank: Vec<u32>,
-    move specials: Vec<SpecialToken>,
+    move added: Vec<AddedToken>,
 ) -> Tokenizer fails { LoadError } {
     let n_entries: u64 = entry_rank.len()
     if entry_off.len() != n_entries || entry_len.len() != n_entries || pool.len() > std.u32.MAX.to_u64() {
         fail .BadFormat
     }
-    if n_entries < 256u64 || n_entries + specials.len() > MAX_TOKEN_ID + 1u64 {
+    if n_entries < 256u64 || n_entries + added.len() > MAX_TOKEN_ID + 1u64 {
         fail .BadFormat
     }
     let n_fast7: u64 = 0u64
@@ -354,27 +362,34 @@ priv fn build_tokenizer(
             fail .BadFormat
         }
     }
+    let has_ordinary_added = false
+    let added_starts: [u64; 4] = [0u64; 4]
     let names: Set<str> = Set.new<str>()
-    for i in 0u64..specials.len() {
-        if specials[i].text.is_empty() || !names.insert(specials[i].text.clone()) {
+    for i in 0u64..added.len() {
+        if added[i].text.is_empty() || !names.insert(added[i].text.clone()) {
             fail .BadFormat
         }
-        let sid: u32 = specials[i].id
+        let b0 = added[i].text.byte(0u64).to_u64()
+        added_starts[b0 >> 6u64] = added_starts[b0 >> 6u64] | (1u64 << (b0 & 63u64))
+        if !added[i].special {
+            has_ordinary_added = true
+        }
+        let sid: u32 = added[i].id
         if sid > max_id {
             max_id = sid
         }
     }
 
     let dec_len: u64 = max_id.to_u64() + 1u64
-    if max_id.to_u64() > MAX_TOKEN_ID || n_entries + specials.len() > dec_len {
+    if max_id.to_u64() > MAX_TOKEN_ID || n_entries + added.len() > dec_len {
         fail .InvalidRank
     }
     let id_to_entry: Vec<u32> = Vec.with_capacity<u32>(dec_len)
     for _ in 0u64..dec_len {
         id_to_entry.push(EMPTY_SLOT)
     }
-    for i in 0u64..(n_entries + specials.len()) {
-        let id: u32 = if i < n_entries { entry_rank[i] } else { specials[i - n_entries].id }
+    for i in 0u64..(n_entries + added.len()) {
+        let id: u32 = if i < n_entries { entry_rank[i] } else { added[i - n_entries].id }
         if id_to_entry[id.to_u64()] != EMPTY_SLOT {
             fail .InvalidRank
         }
@@ -398,7 +413,14 @@ priv fn build_tokenizer(
         slots: move slots
         mask: lmask
         id_to_entry: move id_to_entry
-        specials: move specials
+        added: move added
+        added_starts
+        has_ordinary_added
+        hf: false
+        direct_short: true
+        nfc: false
+        pair_priority: Map.new<u64, u32>()
+        merge_ids: []
     }
 }
 
@@ -425,7 +447,7 @@ pub fn Tokenizer.decode_bytes(tok: Tokenizer, tokens: [u32]) -> std.bytes.Bytes 
             let off: u64 = offs[entry].to_u64()
             out.push_bytes(pool[off..(off + lens[entry].to_u64())])
         } else {
-            out.push_str(tok.specials[entry - offs.len].text)
+            out.push_str(tok.added[entry - offs.len].text)
         }
     }
     move out

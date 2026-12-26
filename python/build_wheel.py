@@ -5,6 +5,7 @@ import argparse
 import base64
 import hashlib
 import os
+from pathlib import Path
 import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -30,10 +31,10 @@ def main():
     whl_name = f"pulse_tok-{ver}-py3-none-{args.plat}.whl"
     whl_path = os.path.join(args.out, whl_name)
 
-    readme = open(os.path.join(ROOT, "README.md"), "rb").read()
-    license_txt = open(os.path.join(ROOT, "LICENSE"), "rb").read()
-    init_py = open(os.path.join(ROOT, "python", "pulse_tok", "__init__.py"), "rb").read()
-    lib_bytes = open(args.lib, "rb").read()
+    readme = (Path(ROOT) / "README.md").read_bytes()
+    license_txt = (Path(ROOT) / "LICENSE").read_bytes()
+    init_py = (Path(ROOT) / "python" / "pulse_tok" / "__init__.py").read_bytes()
+    lib_bytes = Path(args.lib).read_bytes()
 
     metadata = (
         f"Metadata-Version: 2.1\n"

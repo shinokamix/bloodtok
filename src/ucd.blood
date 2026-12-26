@@ -1,5 +1,5 @@
 /// Compact L1-resident Unicode General Category table for pre-tokenization.
-/// Covers all 1,114,112 Unicode scalar values in ~22.5 KiB with O(1) branchless lookup.
+/// Covers all 1,114,112 Unicode 18.0 code points in ~22.5 KiB with O(1) branchless lookup.
 namespace pulse
 
 priv const CAT_OTHER: u8 = 0

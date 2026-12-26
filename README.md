@@ -45,6 +45,8 @@ The native benchmarks use Blood with `--opt 3 --lto full` and Rust with `--relea
 
 ### Native Pulse vs Hugging Face `tokenizers 1.0.0`
 
+These measurements predate explicit HF merge validation and NFC support. Re-run the benchmarks for the current implementation.
+
 | Encoding | Workload | HF v1.0 | pulse | Speedup |
 |---|---|---:|---:|---:|
 | `gpt2` | Load | 102.8 ms | 6.7 ms | 15.3× |
@@ -76,11 +78,10 @@ The native benchmarks use Blood with `--opt 3 --lto full` and Rust with `--relea
 [Build from source](#build-from-source) first.
 
 ```bash
-python3 bench/setup_bench.py
-python3 bench/verify_parity.py
-(cd bench/rust_bench && cargo run --release)
-python3 bench/compare_all.py
-node bench/test_wasm.mjs
+scripts/prepare.sh
+blood test
+(cd bench/rust && cargo run --release --bin bench)
+node tests/wasm.mjs
 ```
 
 ## Installation
@@ -100,7 +101,7 @@ pip install https://github.com/shinokamix/pulse/releases/download/v0.2.0/pulse_t
 ### CLI
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/shinokamix/pulse/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/shinokamix/pulse/main/scripts/install.sh | sh
 ```
 
 ### Blood package
@@ -125,18 +126,39 @@ blood build pulse --target wasm32-unknown-unknown --emit cdylib --opt z -o pulse
 
 ### Checking a change
 
-After building the CLI and shared library, run the offline checks from the repository root.
+Run `scripts/prepare.sh` once from the repository root. It downloads about 38 MiB of pinned vocabularies, corpora and Unicode data with curl and verifies SHA-256 checksums. Existing valid files are reused.
 
 ```bash
+blood check
+blood lint
 blood test
-PYTHONPATH=python python3 tests/test_contract.py
 ```
 
-Add a row to `CASES` in `tests/test_contract.py` for a new encoding example. The fixture assigns each byte its own ID and merges runs of `a`. One table checks both vocabulary formats through the CLI and Python, including batch order and counts. Use `bench/verify_parity.py` for real vocabularies after running `bench/setup_bench.py`. It compares every ID in the five OpenAI encodings with tiktoken, including gaps, and checks GPT-2 and Qwen2.5 on the four corpora.
+All core tests live in `src/test.blood` and run offline with Blood alone. Run `blood test --release` to exercise optimized code. Use `blood test -k golden` for the seven real encodings or `blood test -k contract` for synthetic models. The synthetic tests work on a fresh checkout without downloads.
+
+The suite includes selected [OpenAI tiktoken 0.14.0 cases](https://github.com/openai/tiktoken/blob/0.14.0/tests/test_encoding.py) for whitespace, special tokens, repeated input and incomplete UTF-8. Run `blood test -k Unicode` to check all [NFC normalization vectors](https://www.unicode.org/Public/16.0.0/ucd/NormalizationTest.txt) and [general categories](https://www.unicode.org/Public/18.0.0/ucd/extracted/DerivedGeneralCategory.txt). The versions match the two tables in Pulse. NFC uses Unicode 16.0 and pre-tokenization uses Unicode 18.0.
+
+The tests compare exact token IDs and decoded text in `tests/` with cached, uncached and parallel results. For large inputs they compare SHA-256 digests of the token streams. Vocabulary checks include reserved gaps, raw bytes and re-encoding valid UTF-8. A native test failure never rewrites a fixture.
+
+### Integration and reference checks
+
+After building the shared library, run `PYTHONPATH=python python3 python/test.py` for the Python bindings and `node tests/wasm.mjs` after building WebAssembly. CI checks CLI, Python and WebAssembly and runs both debug and optimized native tests on pull requests and pushes to main.
+
+The independent reference check runs in Rust against `tiktoken-rs` and Hugging Face `tokenizers` without loading Pulse. It runs weekly, on manual runs and before releases.
+
+```bash
+(cd bench/rust && cargo run --release --bin reference)
+```
+
+For intentional changes to the reference inputs or versions, run `(cd bench/rust && cargo run --release --bin reference -- --update)`, review the fixture diff and rerun `blood test`. Keep the expected results fixed while optimizing the core.
 
 ### Vocabulary and decode errors
 
 Both loaders require all 256 single bytes, unique mergeable byte sequences and unique IDs. GPT-2 can list the same special token in both `model.vocab` and `added_tokens` when the text and ID agree.
+
+The HF loader supports the GPT-2 ByteLevel and Qwen2.5 Split + ByteLevel profiles with explicit BPE pairs. It verifies short vocabulary entries against the merge list at load time before enabling direct lookup. Ordinary added tokens match in both modes. Special tokens match in `.WithSpecial`. Qwen2.5 applies NFC to ordinary text, so decoding can return canonically composed text. The NFC tables in `src/nfc_data.blood` follow Unicode 16.0.0 and are verified against `NormalizationTest.txt`.
+
+The loader rejects unsupported configurations including prefix spaces, dropout, other normalizers, normalized added tokens with NFC, and added tokens with word or whitespace constraints.
 
 Blood reports `LoadError` for an invalid vocabulary and `UnknownToken` for an unknown ID. Python raises `KeyError` for an unknown ID. The CLI exits with status 2 and writes no partial text.
 

@@ -1,5 +1,5 @@
 [package]
-name = "pulse-rust-bench"
+name = "pulse-bench"
 version = "0.1.0"
 edition = "2024"
 
@@ -8,7 +8,10 @@ anyhow = "1.0"
 tiktoken-rs = "0.12.1"
 tokenizers = "1.0.0"
 rayon = "1.10"
+serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10"
+unicode-normalization = "0.1"
 
 [profile.release]
 opt-level = 3

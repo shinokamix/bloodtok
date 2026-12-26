@@ -71,7 +71,15 @@ priv fn make_scratch(enable_cache: bool) -> Scratch {
     }
 }
 
-/// Only pieces of 2 to 31 bytes that missed the vocabulary reach this cache.
+priv fn merge_piece(tok: Tokenizer, data: [u8], start: u64, len: u64, mut scratch: Scratch, mut out: Vec<u32>) {
+    if tok.hf {
+        encode_hf_piece(tok, data[start..(start + len)], mut scratch, mut out)
+    } else {
+        bpe_merge_short(tok, data, start, len, mut out)
+    }
+}
+
+/// Cache short pieces that missed the vocabulary.
 @inline(never)
 @overflow(wrap)
 priv fn encode_multitok_cached(
@@ -91,7 +99,7 @@ priv fn encode_multitok_cached(
         return
     }
     if scratch.cache_ctrl.len() == 0u64 {
-        bpe_merge_short(tok, data, start, len, mut out)
+        merge_piece(tok, data, start, len, mut scratch, mut out)
         return
     }
 
@@ -126,7 +134,7 @@ priv fn encode_multitok_cached(
 
     // Cache miss: compute BPE and store in first empty slot in 16-slot window (or evict home)
     let out_before: u64 = out.len()
-    bpe_merge_short(tok, data, start, len, mut out)
+    merge_piece(tok, data, start, len, mut scratch, mut out)
     let produced = out.len() - out_before
 
     let empty_mask: u32 = (cv == std.simd.u8x16.splat(0u8)).bitmask()
@@ -234,6 +242,10 @@ priv fn encode_piece(
         return
     }
 
+    if tok.hf {
+        encode_hf_piece(tok, data[start..(start + len)], mut scratch, mut out)
+        return
+    }
     let whole: u32 = lookup_long(tok, data, start, len)
     if whole != NO_RANK {
         out.push(whole)

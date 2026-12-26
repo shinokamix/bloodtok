@@ -14,6 +14,16 @@ priv fn encode_spans(
     if n_spans == 0u64 {
         return
     }
+    if !tok.direct_short {
+        let start = start_pos
+        for i in 0u64..n_spans {
+            let end = scratch.spans[i]
+            encode_hf_piece(tok, data[start..end], mut scratch, mut out)
+            start = end
+        }
+        scratch.spans.clear()
+        return
+    }
     let f7: [Fast7Slot] = tok.flat7.view_of()
     let f7_shift: u64 = tok.flat7_shift
     let data_len: u64 = data.len

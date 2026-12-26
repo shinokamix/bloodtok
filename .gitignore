@@ -21,15 +21,13 @@ build/
 
 # Python virtualenvs & bytecode
 .venv/
-bench/.venv/
 __pycache__/
 *.py[cod]
 .pytest_cache/
 
-# Downloaded vocabularies & generated benchmark corpora (reproducible via bench/setup_bench.py)
-bench/vocabs/
-bench/corpora/
-bench/rust_bench/target/
+# Downloaded vocabularies, corpora & Unicode tables (reproducible via scripts/prepare.sh)
+data/
+bench/rust/target/
 
 # OS / editor noise
 .DS_Store

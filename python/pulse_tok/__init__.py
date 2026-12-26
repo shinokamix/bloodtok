@@ -12,6 +12,7 @@ from __future__ import annotations
 import array
 import ctypes
 import hashlib
+import json
 import os
 import re
 import tempfile
@@ -234,6 +235,7 @@ class Encoding:
         handle: int,
         special_tokens: Optional[Dict[str, int]] = None,
         eot_token: Optional[int] = None,
+        ordinary_added: Optional[Dict[str, int]] = None,
     ):
         if handle == 0:
             raise ValueError(f"Failed to load vocabulary for {name!r}")
@@ -241,6 +243,7 @@ class Encoding:
         self._handle = handle
         self._lock = threading.Lock()
         self._special_tokens: Dict[str, int] = dict(special_tokens or {})
+        self._ordinary_added: Dict[str, int] = dict(ordinary_added or {})
         self._eot_token = eot_token
         self._tok_cap = 4096
         self._tok_buf = (ctypes.c_uint32 * self._tok_cap)()
@@ -372,17 +375,19 @@ class Encoding:
                 n = self._encode_raw_locked(raw, with_special=True)
                 return self._tok_buf[:n]
 
-        # Subset of special tokens allowed -> split longest-match in Python, encode spans in Blood.
-        active = sorted((s for s in allowed if s in self._special_tokens), key=len, reverse=True)
-        if not active:
+        # Subset of special tokens allowed -> split longest-match in Python (including ordinary added tokens), encode spans in Blood.
+        allowed_map = {s: self._special_tokens[s] for s in allowed if s in self._special_tokens}
+        if not allowed_map:
             return self.encode_ordinary(text)
+        active_map = {**self._ordinary_added, **allowed_map}
+        active = sorted(active_map, key=len, reverse=True)
         pat = re.compile("|".join(re.escape(s) for s in active))
         out: List[int] = []
         pos = 0
         for m in pat.finditer(text):
             if m.start() > pos:
                 out.extend(self.encode_ordinary(text[pos : m.start()]))
-            out.append(self._special_tokens[m.group(0)])
+            out.append(active_map[m.group(0)])
             pos = m.end()
         if pos < len(text):
             out.extend(self.encode_ordinary(text[pos:]))
@@ -493,19 +498,23 @@ def from_hf_json(path: str, name: str = "qwen2.5") -> Encoding:
     with open(path, "rb") as f:
         data = f.read()
     handle = _load_vocab(data, name, hf_json=True)
-    # Extract special tokens metadata for `allowed_special` / `disallowed_special` parity
-    import json
-
+    if handle == 0:
+        raise ValueError(f"Failed to load vocabulary for {name!r}")
+    # Extract special and ordinary added token metadata for `allowed_special` / `disallowed_special` parity
     specials: Dict[str, int] = {}
+    ordinary_added: Dict[str, int] = {}
     try:
         parsed = json.loads(data)
         for tok in parsed.get("added_tokens", []):
-            if tok.get("special") and "content" in tok and "id" in tok:
-                specials[tok["content"]] = int(tok["id"])
+            if "content" in tok and "id" in tok:
+                if tok.get("special"):
+                    specials[tok["content"]] = int(tok["id"])
+                else:
+                    ordinary_added[tok["content"]] = int(tok["id"])
     except Exception:
         pass
     eot = specials.get("<|endoftext|>")
-    return Encoding(name, handle, special_tokens=specials, eot_token=eot)
+    return Encoding(name, handle, special_tokens=specials, eot_token=eot, ordinary_added=ordinary_added)
 
 
 def get_encoding(name: str, cache_dir: Optional[str] = None) -> Encoding:
@@ -514,11 +523,12 @@ def get_encoding(name: str, cache_dir: Optional[str] = None) -> Encoding:
         raise ValueError(f"Unknown OpenAI encoding {name!r}; expected one of {sorted(_OFFICIAL_VOCABS)}")
     url, expected_sha, _, _ = meta
     here = os.path.dirname(os.path.abspath(__file__))
-    local_vocab = os.path.join(os.path.dirname(os.path.dirname(here)), "bench", "vocabs", f"{name}.tiktoken")
+    vocab_file = os.path.basename(url)
+    local_vocab = os.path.join(os.path.dirname(os.path.dirname(here)), "data", "vocabs", vocab_file)
     if os.path.exists(local_vocab):
         return from_tiktoken_file(local_vocab, name)
     cdir = cache_dir or os.path.join(os.path.expanduser("~"), ".cache", "pulse_tok")
-    cached = os.path.join(cdir, f"{name}.tiktoken")
+    cached = os.path.join(cdir, vocab_file)
     if not os.path.exists(cached):
         _download_verified(url, expected_sha, cached)
     return from_tiktoken_file(cached, name)

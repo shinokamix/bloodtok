@@ -143,23 +143,44 @@ fn main() {
         .unwrap()
         .parent()
         .unwrap();
-    let tokbench_dir = root.join("bench/corpora/tokbench");
-    let vocab_dir = root.join("bench/vocabs");
+    let corpora_dir = root.join("data/corpora");
+    let vocab_dir = root.join("data/vocabs");
 
     let corpora: Vec<(&str, String)> = CORPORA
         .iter()
         .map(|&name| {
-            let s = fs::read_to_string(tokbench_dir.join(name)).expect("read corpus");
+            let s = fs::read_to_string(corpora_dir.join(name)).expect("read corpus");
             (name, s)
         })
         .collect();
 
-    let batch_raw = fs::read_to_string(tokbench_dir.join("batch_1000.jsonl")).expect("read batch");
-    let batch: Vec<String> = batch_raw
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| serde_json::from_str::<String>(l).expect("parse jsonl string"))
-        .collect();
+    let batch_path = corpora_dir.join("batch_1000.jsonl");
+    let batch: Vec<String> = if batch_path.exists() {
+        fs::read_to_string(&batch_path)
+            .expect("read batch")
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<String>(l).expect("parse jsonl string"))
+            .collect()
+    } else {
+        let mut docs = Vec::with_capacity(1000);
+        for (_, text) in &corpora {
+            let chars: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+            let step = chars.len() / 250;
+            for i in 0..250 {
+                let start = chars[i * step];
+                let end = chars.get((i + 1) * step).copied().unwrap_or(text.len());
+                docs.push(text[start..end].to_string());
+            }
+        }
+        let mut jsonl = String::new();
+        for doc in &docs {
+            jsonl.push_str(&serde_json::to_string(doc).expect("serialize batch doc"));
+            jsonl.push('\n');
+        }
+        let _ = fs::write(&batch_path, jsonl);
+        docs
+    };
     let batch_bytes: usize = batch.iter().map(|s| s.len()).sum();
 
     eprintln!(

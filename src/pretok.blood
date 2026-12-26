@@ -1,5 +1,5 @@
 /// SIMD-accelerated (`std.simd.u8x32`) zero-allocation finite-state pre-tokenizers
-/// for OpenAI (r50k, p50k, cl100k, o200k) and Hugging Face BPE (GPT-2, Qwen 2/2.5/3, Llama 3).
+/// for OpenAI (r50k, p50k, cl100k, o200k) and Hugging Face BPE (GPT-2, Qwen 2/2.5).
 namespace pulse
 
 @derive(Copy, Eq, Show)
@@ -8,7 +8,6 @@ pub enum PreTokKind {
     Cl100k
     O200k
     Qwen2
-    Llama3
 }
 
 /// Checks if `bytes[pos..]` starts with an English contraction (`'s`, `'t`, `'re`, `'ve`, `'m`, `'ll`, `'d`).

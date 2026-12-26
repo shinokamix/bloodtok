@@ -31,8 +31,8 @@ pub fn Encoder.encode_into(mut enc: Encoder, bytes: [u8], mut out: Vec<u32>, mod
 
 @inline
 priv fn encode_text(tok: Tokenizer, bytes: [u8], mut scratch: Scratch, mut out: Vec<u32>, mode: EncodeMode) {
-    if mode == .WithSpecial && tok.specials.len() > 0u64 {
-        encode_specials(tok, bytes, mut scratch, mut out)
+    if tok.has_ordinary_added || (mode == .WithSpecial && tok.added.len() > 0u64) {
+        encode_added(tok, mode, bytes, mut scratch, mut out)
     } else {
         encode_ordinary(tok, bytes, mut scratch, mut out)
     }
@@ -44,9 +44,71 @@ priv fn encode_ordinary(
     mut scratch: Scratch,
     mut out: Vec<u32>,
 ) {
+    if !tok.hf {
+        std.bytes.validate_utf8(bytes) catch {
+            std.Malformed { at } => {
+                encode_invalid(tok, bytes, std.bytes.utf8_rewind_incomplete(bytes, at), mut scratch, mut out)
+                return
+            }
+        }
+    }
+    if tok.nfc && nfc_needed(bytes) {
+        let normalized = normalize_nfc(bytes)
+        encode_pretokens(tok, normalized.view_of(), mut scratch, mut out)
+    } else {
+        encode_pretokens(tok, bytes, mut scratch, mut out)
+    }
+}
+
+/// Match tiktoken's _encode_bytes. The last split may disappear when the
+/// remaining bytes arrive, so merge the last piece and the raw suffix together.
+@inline(never)
+priv fn encode_invalid(tok: Tokenizer, bytes: [u8], at: u64, mut scratch: Scratch, mut out: Vec<u32>) {
+    let prefix = bytes[0u64..at]
+    let base = out.len()
+    let start = 0u64
+    while start < at {
+        let end = match tok.kind {
+            .Cl100k => next_cl100k_or_qwen(prefix, start, 3u64, true),
+            .Qwen2 => next_cl100k_or_qwen(prefix, start, 1u64, false),
+            .O200k => next_o200k(prefix, start),
+            .R50k => next_r50k(prefix, start),
+        }
+        let before = out.len()
+        encode_piece(tok, prefix, start, end - start, mut scratch, mut out)
+        if end == at {
+            // The first token of the last piece can extend a whitespace run.
+            let keep = before
+            if space_token_len(tok, out[before]) > 0u64 {
+                while keep > base {
+                    let len = space_token_len(tok, out[keep - 1u64])
+                    if len == 0u64 { break }
+                    keep -= 1u64
+                    start -= len
+                }
+            }
+            out.truncate(keep)
+            break
+        }
+        start = end
+    }
+    encode_piece(tok, bytes, start, bytes.len - start, mut scratch, mut out)
+}
+
+priv fn space_token_len(tok: Tokenizer, id: u32) -> u64 {
+    let entry = tok.id_to_entry[id.to_u64()].to_u64()
+    let pos = tok.entry_off[entry].to_u64()
+    let len = tok.entry_len[entry].to_u64()
+    for i in pos..(pos + len) {
+        let b = tok.pool[i]
+        if b != ' ' && b != '\n' && b != '\t' { return 0u64 }
+    }
+    len
+}
+
+priv fn encode_pretokens(tok: Tokenizer, bytes: [u8], mut scratch: Scratch, mut out: Vec<u32>) {
     match tok.kind {
         .Cl100k => encode_loop_cl100k(tok, bytes, mut scratch, mut out, 3u64, true),
-        .Llama3 => encode_loop_cl100k(tok, bytes, mut scratch, mut out, 3u64, false),
         .Qwen2 => encode_loop_cl100k(tok, bytes, mut scratch, mut out, 1u64, false),
         .O200k => encode_loop_o200k(tok, bytes, mut scratch, mut out),
         .R50k => encode_loop_r50k(tok, bytes, mut scratch, mut out),
@@ -54,22 +116,21 @@ priv fn encode_ordinary(
 }
 
 /// Scan left to right. At the first matching position, prefer the longest token.
-priv fn encode_specials(tok: Tokenizer, bytes: [u8], mut scratch: Scratch, mut out: Vec<u32>) {
-    let starts: [bool; 256] = [false; 256]
-    for token in tok.specials {
-        let text: [u8] = token.text
-        starts[text[0u64].to_u64()] = true
-    }
+priv fn encode_added(tok: Tokenizer, mode: EncodeMode, bytes: [u8], mut scratch: Scratch, mut out: Vec<u32>) {
     let ordinary = 0u64
     let pos = 0u64
     while pos < bytes.len {
-        if !starts[bytes[pos].to_u64()] {
+        let b = bytes[pos].to_u64()
+        if (tok.added_starts[b >> 6u64] & (1u64 << (b & 63u64))) == 0u64 {
             pos += 1u64
             continue
         }
         let best_len = 0u64
         let best_id = NO_RANK
-        for token in tok.specials {
+        for token in tok.added {
+            if token.special && mode == .Ordinary {
+                continue
+            }
             let text: [u8] = token.text
             if text.len > best_len && text.len <= bytes.len - pos && slice_eq(bytes, pos, text, 0u64, text.len) {
                 best_len = text.len

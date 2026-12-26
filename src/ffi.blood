@@ -138,7 +138,7 @@ pub fn pulse_count_ordinary(handle: u64, text: [u8], mut out_len: [u64]) -> i32 
     let res: Option<i32> = std.hot.try_with_box_mut<PulseHandle, i32>(handle) { mut h =>
         // Keep the last encode result available to pulse_copy_last_tokens.
         let start = h.out_ids.len()
-        encode_ordinary(h.tok, text, mut h.scratch, mut h.out_ids)
+        encode_text(h.tok, text, mut h.scratch, mut h.out_ids, .Ordinary)
         out_len[0u64] = h.out_ids.len() - start
         h.out_ids.truncate(start)
         STATUS_OK

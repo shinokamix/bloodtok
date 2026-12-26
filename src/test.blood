@@ -1,0 +1,460 @@
+/// Public API parity with tiktoken and Hugging Face. Reference data lives in tests/.
+namespace pulse
+
+@derive(std.Json)
+priv struct Example {
+    text: str
+    ids: Vec<u32>
+    decoded: Option<str>
+    ordinary: Option<Vec<u32>>
+    special_only: Option<bool>
+}
+
+@derive(std.Json)
+priv struct Corpus {
+    file: str
+    count: u64
+    digest: str
+}
+
+@derive(std.Json)
+priv struct Golden {
+    path: str
+    size: u64
+    digest: str
+    corpora: Vec<Corpus>
+    examples: Vec<Example>
+}
+
+priv fn check_ids(label: str, actual: [u32], expected: [u32]) needs { std.r#test.Asserts } {
+    if actual.len != expected.len {
+        std.r#test.assert_msg(false, "$label expected ${expected.len} tokens, got ${actual.len}")
+        return
+    }
+    for i in 0u64..expected.len {
+        if actual[i] != expected[i] {
+            std.r#test.assert_msg(false, "$label token $i expected ${expected[i]}, got ${actual[i]}")
+        }
+    }
+}
+
+priv fn check_examples(tok: Tokenizer, cases: [Example], mode: EncodeMode) needs { std.r#test.Asserts, std.tasks.Tasks } fails { UnknownToken, std.Malformed } {
+    assert cases.len > 0u64
+    let docs: Vec<str> = []
+    let rows: Vec<u64> = []
+    for i in 0u64..cases.len {
+        if mode == .Ordinary && (cases[i].special_only ?? false) {
+            continue
+        }
+        docs.push(cases[i].text.clone())
+        rows.push(i)
+    }
+    let batch = tok.encode_batch(docs.view_of(), mode)
+    assert batch.len() == docs.len()
+    let cached = tok.encoder()
+    let plain = tok.encoder(false)
+    let out: Vec<u32> = []
+    for j in 0u64..docs.len() {
+        let i = rows[j]
+        let example = cases[i]
+        let expected = example.ids.view_of()
+        if mode == .Ordinary && example.ordinary is .Some(ids) {
+            expected = ids.view_of()
+        }
+        check_ids("case $i batch", batch[j].view_of(), expected)
+        out.clear()
+        plain.encode_into(example.text, mut out, mode)
+        check_ids("case $i uncached", out.view_of(), expected)
+        for pass in 0u64..3u64 {
+            if pass == 2u64 {
+                cached.clear_cache()
+            }
+            out.clear()
+            cached.encode_into(example.text, mut out, mode)
+            check_ids("case $i cached pass $pass", out.view_of(), expected)
+        }
+        std.r#test.assert_eq("case $i count", tok.count(example.text, mode), expected.len)
+        let decoded = tok.decode(expected)?
+        if example.decoded is .Some(want) {
+            std.r#test.assert_eq_str("case $i decode", decoded, want)
+        } else {
+            std.r#test.assert_eq_str("case $i decode", decoded, example.text)
+        }
+    }
+}
+
+/// Frame lengths in little-endian u32, with 0xffffffff reserved for an ID gap.
+priv fn vocabulary_digest(tok: Tokenizer, mode: EncodeMode) -> str {
+    let bytes = std.bytes.Bytes.new()
+    let encoder = tok.encoder()
+    let ids: Vec<u32> = []
+    for i in 0u64..tok.n_vocab() {
+        let single: [u32; 1] = [i.to_u32()]
+        let raw = tok.decode_bytes(single) catch {
+            UnknownToken { .. } => {
+                bytes.push_u32_le(std.u32.MAX)
+                continue
+            }
+        }
+        bytes.push_u32_le(raw.view_of().len.to_u32())
+        bytes.push_bytes(raw.view_of())
+        let text = std.text.from_utf8_slice(raw.view_of()) catch { std.Malformed { .. } => continue }
+        ids.clear()
+        encoder.encode_into(text, mut ids, mode)
+        bytes.push_u32_le(ids.len().to_u32())
+        for id in ids {
+            bytes.push_u32_le(id)
+        }
+    }
+    std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+}
+
+priv fn check_corpus(tok: Tokenizer, corpus: Corpus) needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError } {
+    let path = "data/corpora/${corpus.file}"
+    std.r#test.assert_msg(std.sys.Fs.exists(path)?, "Missing $path. Run scripts/prepare.sh")
+    let raw = std.sys.Fs.read(path)?
+    let ids = tok.encode(raw.view_of())
+    std.r#test.assert_eq(corpus.file, ids.len(), corpus.count)
+    let bytes = std.bytes.Bytes.with_capacity(ids.len() * 4u64)
+    for id in ids {
+        bytes.push_u32_le(id)
+    }
+    std.r#test.assert_eq_str(corpus.file, std.enc.hex_32(std.crypto.sha256(bytes.view_of())), corpus.digest)
+}
+
+priv fn check_golden(name: str) needs { std.sys.Fs, std.tasks.Tasks, std.r#test.Asserts } fails { std.sys.IoError, std.json.Bad, std.Malformed, LoadError, UnknownToken } {
+    let data = std.sys.Fs.read("tests/$name.json")?
+    let golden = std.json.decode_bytes<Golden>(data.view_of())?
+    let path = "data/vocabs/${golden.path}"
+    std.r#test.assert_msg(std.sys.Fs.exists(path)?, "Missing $path. Run scripts/prepare.sh")
+    let tok = load_vocab_file(path, name)?
+    assert tok.n_vocab() == golden.size
+    check_examples(tok, golden.examples.view_of(), .WithSpecial)?
+    check_examples(tok, golden.examples.view_of(), .Ordinary)?
+    if golden.path.ends_with(".tiktoken") {
+        check_repetitions(tok, name)?
+    }
+    let mode: EncodeMode = if golden.path.ends_with(".json") { .WithSpecial } else { .Ordinary }
+    std.r#test.assert_eq_str("$name vocabulary", vocabulary_digest(tok, mode), golden.digest)
+    assert golden.corpora.len() == 4u64
+    for corpus in golden.corpora {
+        check_corpus(tok, corpus)?
+    }
+}
+
+test "golden cl100k_base" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        check_golden("cl100k_base")?
+    }
+}
+
+test "golden o200k_base" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        check_golden("o200k_base")?
+    }
+}
+
+test "golden r50k_base" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        check_golden("r50k_base")?
+    }
+}
+
+test "golden p50k_base" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        check_golden("p50k_base")?
+    }
+}
+
+test "golden p50k_edit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        check_golden("p50k_edit")?
+    }
+}
+
+test "golden gpt2" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        check_golden("gpt2")?
+    }
+}
+
+test "golden qwen2.5" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        check_golden("qwen2.5")?
+    }
+}
+
+/// Synthetic byte vocabularies and invalid inputs.
+priv fn check_mini(tok: Tokenizer, cases: [Example]) needs { std.r#test.Asserts, std.tasks.Tasks } fails { UnknownToken, std.Malformed } {
+    check_examples(tok, cases, .Ordinary)?
+    check_examples(tok, cases, .WithSpecial)?
+    let all: Vec<u32> = []
+    for i in 0u64..256u64 {
+        all.push(i.to_u32())
+    }
+    let bytes = tok.decode_bytes(all.view_of())?
+    assert bytes.view_of().len == 256u64
+    for i in 0u64..256u64 {
+        assert bytes.view_of()[i] == i.to_u8()
+    }
+    let eot = "<|endoftext|>"
+    check_ids("special", tok.encode(eot, .WithSpecial).view_of(), [50256u32])
+    assert tok.decode([50256u32])? == eot
+    let ordinary = tok.encode(eot)
+    let text: [u8] = eot
+    assert ordinary.len() == text.len
+    for i in 0u64..text.len {
+        assert ordinary[i] == text[i].to_u32()
+    }
+    let bad: [u32; 3] = [261, 50257, 0xFFFF_FFFF]
+    for id in bad {
+        let result: Result<std.bytes.Bytes, UnknownToken> = try tok.decode_bytes([97u32, id, 98u32])
+        assert result.is_err()
+        assert tok.decode([97u32, 98u32])? == "ab"
+    }
+}
+
+test "contract byte vocabulary and decode gaps in both formats" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let raw = std.sys.Fs.read("tests/mini_cases.json")?
+        let cases = std.json.decode_bytes<Vec<Example>>(raw.view_of())?
+        let tt = load_vocab_file("tests/mini.tiktoken", "r50k_base")?
+        let hf = load_vocab_file("tests/mini.json", "gpt2")?
+        check_mini(tt, cases.view_of())?
+        check_mini(hf, cases.view_of())?
+    }
+}
+
+priv fn reject_vocab(data: str, hf: bool) needs { std.r#test.Asserts } {
+    let name = if hf { "gpt2" } else { "r50k_base" }
+    let result: Result<Tokenizer, LoadError> = try load_named_vocab(data, name, hf)
+    assert result.is_err()
+}
+
+test "contract reject duplicate bytes, missing bytes and ID collisions" {
+    provide { std.sys.Host } {
+        let tt = std.sys.Fs.read_text("tests/mini.tiktoken")?
+        reject_vocab("", false)
+        reject_vocab("YQ== 4000000000\n", false)
+        reject_vocab("YQ== 99999999999999999999999999\n", false)
+        reject_vocab(" 0\n", false)
+        reject_vocab(tt.replace("AA== 0\n", ""), false)
+        reject_vocab("${tt}YWI= 97\n", false)
+        reject_vocab("${tt}YWI= 50256\n", false)
+        let lengths: [u64; 4] = [1, 2, 8, 32]
+        for n in lengths {
+            let raw = std.text.repeat("a", n)
+            let token = std.enc.base64_str(raw, .Standard)
+            reject_vocab("${tt}$token 261\n", false)
+        }
+    }
+}
+
+priv fn reject_change(source: str, from_text: str, replacement: str) needs { std.r#test.Asserts } {
+    let changed = source.replace(from_text, replacement)
+    assert changed != source
+    reject_vocab(changed, true)
+}
+
+test "contract reject invalid HF models, merges, added tokens and pre-tokenizers" {
+    provide { std.sys.Host } {
+        let hf = std.sys.Fs.read_text("tests/mini.json")?
+        reject_vocab("", true)
+        reject_change(hf, "\\u0100", "\\uD800\\u0041")
+        reject_change(hf, "\"\\u0100\": 0, ", "")
+        reject_change(hf, "\"aa\": 256", "\"aa\": 97")
+        reject_change(hf, "\"aa\": 256", "\"aa\": 50256")
+        reject_change(hf, "\"BPE\"", "\"WordPiece\"")
+        reject_change(hf, "[\"a\", \"a\"]", "[\"a\", \"missing\"]")
+        reject_change(hf, "[\"a\", \"a\"]", "[\"a\", \"a\"], [\"a\", \"a\"]")
+        reject_change(hf, "[\"a\", \"a\"]", "[\"a\", \"b\"]")
+        reject_change(hf, "\"BPE\"", "\"BPE\", \"dropout\": 0.1")
+        reject_change(hf, "\"BPE\"", "\"BPE\", \"ignore_merges\": true")
+        reject_change(hf, "\"add_prefix_space\": false", "\"add_prefix_space\": true")
+        reject_change(hf, "\"pre_tokenizer\": {\"type\": \"ByteLevel\"", "\"pre_tokenizer\": {\"type\": \"Whitespace\"")
+        reject_change(hf, "\"decoder\": {\"type\": \"ByteLevel\"", "\"decoder\": {\"type\": \"WordPiece\"")
+        reject_change(hf, "\"lstrip\": false", "\"lstrip\": true")
+        reject_change(hf, "\"single_word\": false", "\"single_word\": true")
+        reject_change(hf, "\"model\":", "\"normalizer\": {\"type\": \"Lowercase\"}, \"model\":")
+    }
+}
+
+@derive(std.Json)
+priv struct PairModel {
+    source: str
+    examples: Vec<Example>
+}
+
+test "contract HF pair order, unreachable vocabulary entries, overlapping tokens and NFC" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let data = std.sys.Fs.read("tests/pairs.json")?
+        let models = std.json.decode_bytes<Vec<PairModel>>(data.view_of())?
+        assert models.len() == 3u64
+        for model in models {
+            let tok = load_hf_json_bytes(model.source, .R50k)?
+            check_examples(tok, model.examples.view_of(), .Ordinary)?
+            check_examples(tok, model.examples.view_of(), .WithSpecial)?
+        }
+    }
+}
+
+/// OpenAI tiktoken 0.14.0 tests/test_encoding.py exercises long runs by round trip.
+priv fn check_repetitions(tok: Tokenizer, name: str) needs { std.r#test.Asserts } fails { UnknownToken, std.Malformed } {
+    let units: [str; 6] = ["^", "0", "a", "'s", " ", "\n"]
+    for unit in units {
+        let run = std.text.repeat(unit, 10000u64)
+        let inputs: [str; 3] = [run.clone(), " $run", " ${run}\n"]
+        for text in inputs {
+            let ids = tok.encode(text)
+            assert tok.decode(ids.view_of())? == text
+        }
+    }
+    if name == "o200k_base" {
+        let text = std.text.repeat("x", 1000000u64)
+        let ids = tok.encode(text)
+        assert tok.decode(ids.view_of())? == text
+    }
+}
+
+test "OpenAI cl100k_base truncated UTF-8 and arbitrary byte round trips" (seed: u64) {
+    provide { std.sys.Host } {
+        let tok = load_vocab_file("data/vocabs/cl100k_base.tiktoken", "cl100k_base")?
+        let truncated: [u8; 5] = [32, 236, 139, 164, 237]
+        check_ids("truncated UTF-8", tok.encode(truncated).view_of(), [62085u32])
+        let prefixed: [u8; 11] = [104, 101, 108, 108, 111, 32, 32, 236, 139, 164, 237]
+        check_ids("after spaces", tok.encode(prefixed).view_of(), [15339u32, 220u32, 62085u32])
+        let stray = [128u8; 10]
+        for n in 0u64..10u64 {
+            let ids = tok.encode(stray[0u64..n])
+            assert std.bytes.eq(tok.decode_bytes(ids.view_of())?.view_of(), stray[0u64..n])
+        }
+        let rng = std.rand.seeded(seed)
+        let raw: Vec<u8> = []
+        for _ in 0u64..rng.below(256u64) {
+            raw.push(rng.below(256u64).to_u8())
+        }
+        let ids = tok.encode(raw.view_of())
+        assert std.bytes.eq(tok.decode_bytes(ids.view_of())?.view_of(), raw.view_of())
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn hot_encode_zero_alloc(mut encoder: Encoder, bytes: [u8], mut out: Vec<u32>) {
+    encoder.encode_into(bytes, mut out)
+}
+
+test "contract warmed encoder performs no heap allocations or buffer copies" {
+    provide { std.sys.Host } {
+        let tok = load_vocab_file("tests/mini.tiktoken", "r50k_base")?
+        let encoder = tok.encoder()
+        let out = Vec.with_capacity<u32>(256u64)
+        let sample = "hello world! don't panic 123456 hello world"
+        encoder.encode_into(sample, mut out)
+        out.clear()
+        hot_encode_zero_alloc(mut encoder, sample, mut out)
+        assert tok.decode(out.view_of())? == sample
+    }
+}
+
+/// UAX #15. The first three columns normalize to C2, the last two to C4.
+priv fn unicode_sequence(field: str) -> str fails { std.Malformed, std.Overflow } {
+    let text = ""
+    for hex in field.split_whitespace() {
+        text.push_scalar(std.num.parse_u64_radix(hex, 16u8)?.to_u32())
+    }
+    move text
+}
+
+priv fn check_nfc(input: str, expected: str, line: u64) needs { std.r#test.Asserts } {
+    if nfc_needed(input) {
+        let result = normalize_nfc(input)
+        if !std.bytes.eq(result.view_of(), expected) {
+            std.r#test.assert_msg(false, "NormalizationTest.txt line $line, input $input")
+        }
+    } else if input != expected {
+        std.r#test.assert_msg(false, "NFC quick check missed line $line, input $input")
+    }
+}
+
+test "Unicode 16 NFC conformance" {
+    provide { std.sys.Host } {
+        let source = std.sys.Fs.read_text("data/unicode/NormalizationTest.txt")?
+        let part1 = false
+        let listed = Set.new<u32>()
+        let rows = 0u64
+        let number = 0u64
+        for line in source.lines() {
+            number += 1u64
+            if line.is_empty() || line.starts_with("#") {
+                continue
+            }
+            if line.starts_with("@") {
+                part1 = line.starts_with("@Part1 ")
+                continue
+            }
+            let fields = line.split(";")
+            assert fields.len() >= 5u64
+            if part1 {
+                let _ = listed.insert(std.num.parse_u64_radix(fields[0u64], 16u8)?.to_u32())
+            }
+            let c2 = unicode_sequence(fields[1u64])?
+            let c4 = unicode_sequence(fields[3u64])?
+            check_nfc(unicode_sequence(fields[0u64])?, c2, number)
+            check_nfc(c2, c2, number)
+            check_nfc(unicode_sequence(fields[2u64])?, c2, number)
+            check_nfc(c4, c4, number)
+            check_nfc(unicode_sequence(fields[4u64])?, c4, number)
+            rows += 1u64
+        }
+        assert rows == 19965u64
+        // All other scalar values must be unchanged in isolation.
+        let text = ""
+        for cp in 0u64..0x110000u64 {
+            if (cp >= 0xD800u64 && cp <= 0xDFFFu64) || listed.contains(cp.to_u32()) {
+                continue
+            }
+            text.clear()
+            text.push_scalar(cp.to_u32())
+            check_nfc(text, text, 0u64)
+        }
+    }
+}
+
+/// Project Unicode general categories onto Pulse's seven pre-tokenization classes.
+priv fn expected_category(kind: str, cp: u64) -> u8 {
+    if kind.starts_with("Z") || (cp >= 9u64 && cp <= 13u64) || cp == 133u64 {
+        return CAT_SPACE
+    }
+    if kind.starts_with("N") { return CAT_NUM }
+    if kind == "Ll" { return CAT_LOWER }
+    if kind == "Lu" || kind == "Lt" { return CAT_UPPER }
+    if kind.starts_with("L") { return CAT_LETTER_OTHER }
+    if kind.starts_with("M") { return CAT_MARK }
+    CAT_OTHER
+}
+
+test "Unicode 18 general categories" {
+    provide { std.sys.Host } {
+        let source = std.sys.Fs.read_text("data/unicode/DerivedGeneralCategory.txt")?
+        let total = 0u64
+        for line in source.lines() {
+            if line.is_empty() || line.starts_with("#") {
+                continue
+            }
+            let fields = line.split(";")
+            let kind = fields[1u64].split_whitespace()[0u64]
+            let range = fields[0u64].trim().split("..")
+            let first = std.num.parse_u64_radix(range[0u64], 16u8)?
+            let last = std.num.parse_u64_radix(range[range.len() - 1u64], 16u8)?
+            for cp in first..(last + 1u64) {
+                let expected = expected_category(kind, cp)
+                if cat_cp(cp.to_u32()) != expected {
+                    let hex = std.text.fmt_hex_u64_upper(cp, 4u64)
+                    std.r#test.assert_msg(false, "U+$hex expected $kind")
+                }
+                total += 1u64
+            }
+        }
+        assert total == 0x110000u64
+    }
+}
