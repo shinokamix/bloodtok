@@ -68,6 +68,8 @@ class ByteLevelContract(unittest.TestCase):
         for name, suffix, serialize, load in FORMATS:
             path = self.root / ("vocab" + suffix)
             path.write_text(serialize(VOCAB), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load(path, "unknown_encoding")
             enc = load(path, name)
             with self.subTest(name=name):
                 self.assertEqual(enc.encode_ordinary_batch(texts), expected)

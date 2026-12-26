@@ -1,8 +1,8 @@
-/// Loaders for `.tiktoken` vocabularies (pure in-memory + effectful `std.sys.Fs`).
+/// Vocabulary files and the in-memory `.tiktoken` parser.
 namespace pulse
 
 /// Maximum allowed token ID (16,777,215 -> caps decode table to 64 MiB against untrusted vocab OOM DoS).
-pub const MAX_TOKEN_ID: u64 = 16_777_215u64
+priv const MAX_TOKEN_ID: u64 = 16_777_215u64
 
 @derive(Copy, Eq, Show)
 pub enum LoadError {
@@ -12,7 +12,7 @@ pub enum LoadError {
     UnknownEncoding
 }
 
-pub fn special_tokens_for(name: str) -> Vec<SpecialToken> {
+priv fn special_tokens_for(name: str) -> Vec<SpecialToken> {
     let s: Vec<SpecialToken> = []
     if name == "cl100k_base" {
         s.push(SpecialToken { text: "<|endoftext|>", id: 100257u32 })
@@ -34,7 +34,7 @@ pub fn special_tokens_for(name: str) -> Vec<SpecialToken> {
     move s
 }
 
-pub fn pretok_kind_for(name: str) -> PreTokKind fails { LoadError } {
+priv fn pretok_kind_for(name: str) -> PreTokKind fails { LoadError } {
     if name == "cl100k_base" {
         return .Cl100k
     }
@@ -142,13 +142,19 @@ pub fn load_tiktoken_bytes(
         }
     }
 
-    Tokenizer.build(kind, move pool, move entry_off, move entry_len, move entry_rank, move specials)?
+    build_tokenizer(kind, move pool, move entry_off, move entry_len, move entry_rank, move specials)?
 }
 
-/// Effectful loader reading a `.tiktoken` file from `std.sys.Fs` (mockable with `provide { std.sys.MemFs }`).
-pub fn load_tiktoken_file(path: str, encoding_name: str) -> Tokenizer needs { std.sys.Fs } fails { std.sys.IoError, LoadError } {
-    let kind: PreTokKind = pretok_kind_for(encoding_name)?
-    let specials: Vec<SpecialToken> = special_tokens_for(encoding_name)
-    let raw: Vec<u8> = std.sys.Fs.read(path)?
-    load_tiktoken_bytes(raw.view_of(), kind, move specials)?
+priv fn load_named_vocab(data: [u8], name: str, hf_json: bool) -> Tokenizer fails { LoadError } {
+    let kind = pretok_kind_for(name)?
+    if hf_json {
+        return load_hf_json_bytes(data, kind)?
+    }
+    load_tiktoken_bytes(data, kind, special_tokens_for(name))?
+}
+
+/// Read Hugging Face ByteLevel BPE from JSON or a tiktoken rank file.
+pub fn load_vocab_file(path: str, encoding_name: str) -> Tokenizer needs { std.sys.Fs } fails { std.sys.IoError, LoadError } {
+    let raw = std.sys.Fs.read(path)?
+    load_named_vocab(raw.view_of(), encoding_name, path.ends_with(".json"))?
 }

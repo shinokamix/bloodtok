@@ -25,12 +25,12 @@ priv fn make_mini_tiktoken() -> str {
     b.to_str() ?? ""
 }
 
-test "load_tiktoken_file works with MemFs (typed effects, zero disk I/O)" {
+test "load_vocab_file reads tiktoken ranks from MemFs" {
     let vocab_text: str = make_mini_tiktoken()
     provide { std.sys.MemFs } {
         std.sys.write_text("virtual.tiktoken", vocab_text)?
-        let tok: Tokenizer = load_tiktoken_file("virtual.tiktoken", "cl100k_base")?
-        let ids: Vec<u32> = tok.encode_ordinary("hello world")
+        let tok: Tokenizer = load_vocab_file("virtual.tiktoken", "cl100k_base")?
+        let ids: Vec<u32> = tok.encode("hello world")
         assert ids.len() == 2u64
         assert ids[0u64] == 260u32
         assert ids[1u64] == 265u32
@@ -44,12 +44,18 @@ test "special tokens longest-match and encode/decode" {
     let specials: Vec<SpecialToken> = [
         SpecialToken { text: "<|im_start|>", id: 500u32 },
         SpecialToken { text: "<|im_start|>system", id: 501u32 },
+        SpecialToken { text: "[END]", id: 502u32 },
     ]
     let tok: Tokenizer = load_tiktoken_bytes(vocab_text, .Cl100k, move specials)?
-    let ids: Vec<u32> = tok.encode_with_special("<|im_start|>system hello<|im_start|>")
+    let text = "<|im_start|>system[END]hello<|im_start|>tail"
+    let ids = tok.encode(text, .WithSpecial)
+    assert tok.count(text, .WithSpecial) == ids.len()
+    assert tok.encode("[END]").len() == 5u64
     assert ids[0u64] == 501u32
-    assert ids[ids.len() - 1u64] == 500u32
-    assert tok.decode(ids.view_of())? == "<|im_start|>system hello<|im_start|>"
+    assert ids[1u64] == 502u32
+    assert ids[2u64] == 260u32
+    assert ids[3u64] == 500u32
+    assert tok.decode(ids.view_of())? == text
 }
 
 test "o200k pretokenizer respects Branch 1 before Branch 2 on Lo+Lu and M+Lu" {
@@ -97,20 +103,41 @@ test "untrusted vocab loader rejects OOM rank, overflow, zero-len token, and bad
 }
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
-priv fn hot_encode_zero_alloc(tok: Tokenizer, bytes: [u8], mut scratch: Scratch, mut out: Vec<u32>) {
-    tok.encode_ordinary_into(bytes, mut scratch, mut out)
+priv fn hot_encode_zero_alloc(mut encoder: Encoder, bytes: [u8], mut out: Vec<u32>) {
+    encoder.encode_into(bytes, mut out)
 }
 
-test "hot path encode_ordinary_into performs ZERO heap allocations and ZERO buffer copies" {
+test "encoders retain their vocabulary across repeated calls and cache resets" {
+    let vocab = make_mini_tiktoken()
+    let plain = load_tiktoken_bytes(vocab, .Cl100k, [])?
+    let merged = load_tiktoken_bytes("${vocab}YWI= 266\n", .Cl100k, [])?
+    let a = plain.encoder()
+    let b = merged.encoder()
+    let out = Vec.with_capacity<u32>(8u64)
+    for i in 0u64..3u64 {
+        if i == 2u64 {
+            b.clear_cache()
+        }
+        out.clear()
+        a.encode_into("abc", mut out)
+        b.encode_into("abc", mut out)
+        assert out.len() == 5u64
+        assert plain.decode(out.view_of()[0u64..3u64])? == "abc"
+        assert out[3u64] == 266u32
+        assert out[4u64] == 99u32
+    }
+}
+
+test "hot path encode_into performs ZERO heap allocations and ZERO buffer copies" {
     let vocab_text: str = make_mini_tiktoken()
     let tok: Tokenizer = load_tiktoken_bytes(vocab_text, .Cl100k, [])?
-    let scratch: Scratch = Scratch.new()
+    let encoder = tok.encoder()
     let out: Vec<u32> = Vec.with_capacity<u32>(256u64)
     let sample: [u8] = "hello world! don't panic 123456 hello world"
-    hot_encode_zero_alloc(tok, sample, mut scratch, mut out)
+    hot_encode_zero_alloc(mut encoder, sample, mut out)
     assert out.len() > 0u64
     out.clear()
-    hot_encode_zero_alloc(tok, sample, mut scratch, mut out)
+    hot_encode_zero_alloc(mut encoder, sample, mut out)
     assert tok.decode(out.view_of())? == "hello world! don't panic 123456 hello world"
 }
 
@@ -125,27 +152,30 @@ test "property: decode(encode(text)) == text for arbitrary generated inputs incl
         buf.push_byte(ch)
     }
     let text: str = buf.to_str()?
-    let ids: Vec<u32> = tok.encode_ordinary(text)
+    let ids: Vec<u32> = tok.encode(text)
     let roundtrip: str = tok.decode(ids.view_of())?
     assert roundtrip == text
 }
 
-test "encode_ordinary_batch matches sequential encode_ordinary across >32 distinct docs" {
-    let vocab_text: str = make_mini_tiktoken()
-    let tok: Tokenizer = load_tiktoken_bytes(vocab_text, .Cl100k, [])?
+test "encode_batch preserves input order and mode across chunks" {
+    let specials: Vec<SpecialToken> = [SpecialToken { text: "[END]", id: 500u32 }]
+    let tok = load_tiktoken_bytes(make_mini_tiktoken(), .Cl100k, move specials)?
     let docs: Vec<str> = []
     for i in 0u64..80u64 {
-        docs.push("doc_${i}: hello world ${i * 7u64}!")
+        docs.push("doc_${i}: hello world ${i * 7u64}![END]")
     }
-    let batch: Vec<Vec<u32>> = provide { std.tasks.PoolTasks } {
-        tok.encode_ordinary_batch(docs.view_of())
-    }
-    assert batch.len() == docs.len()
-    for i in 0u64..docs.len() {
-        let seq: Vec<u32> = tok.encode_ordinary(docs[i])
-        assert batch[i].len() == seq.len()
-        for j in 0u64..seq.len() {
-            assert batch[i][j] == seq[j]
+    let modes: [EncodeMode; 2] = [.Ordinary, .WithSpecial]
+    for mode in modes {
+        let batch = provide { std.tasks.PoolTasks } {
+            tok.encode_batch(docs.view_of(), mode)
+        }
+        assert batch.len() == docs.len()
+        for i in 0u64..docs.len() {
+            let seq = tok.encode(docs[i], mode)
+            assert batch[i].len() == seq.len()
+            for j in 0u64..seq.len() {
+                assert batch[i][j] == seq[j]
+            }
         }
     }
 }

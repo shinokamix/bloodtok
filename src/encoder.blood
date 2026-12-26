@@ -1,0 +1,133 @@
+/// Reusable encoding over a read-only vocabulary.
+namespace pulse
+
+priv const MIN_CACHE_BYTES: u64 = 4096u64
+
+@derive(Copy, Eq)
+pub enum EncodeMode {
+    Ordinary
+    WithSpecial
+}
+
+/// The vocabulary borrow lasts as long as the cache. Workers share only the vocabulary.
+pub struct Encoder {
+    priv tok: view Tokenizer
+    priv scratch: Scratch
+}
+
+pub fn Tokenizer.encoder(tok: Tokenizer, cache: bool = true) -> Encoder from { tok } {
+    Encoder { tok, scratch: make_scratch(cache) }
+}
+
+pub fn Encoder.clear_cache(mut enc: Encoder) {
+    reset_cache(mut enc.scratch)
+}
+
+/// Append IDs to the caller's buffer. Ordinary mode treats special tokens as text.
+@inline
+pub fn Encoder.encode_into(mut enc: Encoder, bytes: [u8], mut out: Vec<u32>, mode: EncodeMode = .Ordinary) {
+    encode_text(enc.tok, bytes, mut enc.scratch, mut out, mode)
+}
+
+@inline
+priv fn encode_text(tok: Tokenizer, bytes: [u8], mut scratch: Scratch, mut out: Vec<u32>, mode: EncodeMode) {
+    if mode == .WithSpecial && tok.specials.len() > 0u64 {
+        encode_specials(tok, bytes, mut scratch, mut out)
+    } else {
+        encode_ordinary(tok, bytes, mut scratch, mut out)
+    }
+}
+
+priv fn encode_ordinary(
+    tok: Tokenizer,
+    bytes: [u8],
+    mut scratch: Scratch,
+    mut out: Vec<u32>,
+) {
+    match tok.kind {
+        .Cl100k => encode_loop_cl100k(tok, bytes, mut scratch, mut out, 3u64, true),
+        .Llama3 => encode_loop_cl100k(tok, bytes, mut scratch, mut out, 3u64, false),
+        .Qwen2 => encode_loop_cl100k(tok, bytes, mut scratch, mut out, 1u64, false),
+        .O200k => encode_loop_o200k(tok, bytes, mut scratch, mut out),
+        .R50k => encode_loop_r50k(tok, bytes, mut scratch, mut out),
+    }
+}
+
+/// Scan left to right. At the first matching position, prefer the longest token.
+priv fn encode_specials(tok: Tokenizer, bytes: [u8], mut scratch: Scratch, mut out: Vec<u32>) {
+    let starts: [bool; 256] = [false; 256]
+    for token in tok.specials {
+        let text: [u8] = token.text
+        starts[text[0u64].to_u64()] = true
+    }
+    let ordinary = 0u64
+    let pos = 0u64
+    while pos < bytes.len {
+        if !starts[bytes[pos].to_u64()] {
+            pos += 1u64
+            continue
+        }
+        let best_len = 0u64
+        let best_id = NO_RANK
+        for token in tok.specials {
+            let text: [u8] = token.text
+            if text.len > best_len && text.len <= bytes.len - pos && slice_eq(bytes, pos, text, 0u64, text.len) {
+                best_len = text.len
+                best_id = token.id
+            }
+        }
+        if best_len == 0u64 {
+            pos += 1u64
+            continue
+        }
+        if ordinary < pos {
+            encode_ordinary(tok, bytes[ordinary..pos], mut scratch, mut out)
+        }
+        out.push(best_id)
+        pos += best_len
+        ordinary = pos
+    }
+    if ordinary < bytes.len {
+        encode_ordinary(tok, bytes[ordinary..bytes.len], mut scratch, mut out)
+    }
+}
+
+pub fn Tokenizer.encode(tok: Tokenizer, bytes: [u8], mode: EncodeMode = .Ordinary) -> Vec<u32> {
+    let encoder = tok.encoder(bytes.len >= MIN_CACHE_BYTES)
+    let out = Vec.with_capacity<u32>((bytes.len >> 2u64) + 16u64)
+    encoder.encode_into(bytes, mut out, mode)
+    move out
+}
+
+pub fn Tokenizer.count(tok: Tokenizer, bytes: [u8], mode: EncodeMode = .Ordinary) -> u64 {
+    tok.encode(bytes, mode).len()
+}
+
+/// Each chunk borrows the same vocabulary and owns its encoder. Results retain input order.
+pub fn Tokenizer.encode_batch(tok: Tokenizer, docs: [str], mode: EncodeMode = .Ordinary) -> Vec<Vec<u32>> needs { std.tasks.Tasks } {
+    let n: u64 = docs.len
+    let results: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n)
+    for _ in 0u64..n {
+        results.push([])
+    }
+    let chunk_size: u64 = if n > 32u64 { (n + 31u64) / 32u64 } else { 1u64 }
+    let res_mut: [Vec<u32>] = results.items.slice_mut(0u64, n)
+    std.tasks.par_for_chunks_mut(mut res_mut, chunk_size) { chunk_idx, mut chunk =>
+        let base: u64 = chunk_idx * chunk_size
+        let size = 0u64
+        for j in 0u64..chunk.len {
+            size += docs[base + j].len()
+            if size >= MIN_CACHE_BYTES {
+                break
+            }
+        }
+        let encoder = tok.encoder(size >= MIN_CACHE_BYTES)
+        for j in 0u64..chunk.len {
+            let doc_bytes: [u8] = docs[base + j]
+            let out: Vec<u32> = Vec.with_capacity<u32>((doc_bytes.len >> 2u64) + 16u64)
+            encoder.encode_into(doc_bytes, mut out, mode)
+            chunk[j] = move out
+        }
+    }
+    move results
+}

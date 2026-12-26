@@ -1,0 +1,580 @@
+/// Collect pre-token boundaries in blocks and probe four short pieces at once.
+namespace pulse
+
+@inline(never)
+@overflow(wrap)
+priv fn encode_spans(
+    tok: Tokenizer,
+    data: [u8],
+    start_pos: u64,
+    mut scratch: Scratch,
+    mut out: Vec<u32>,
+) {
+    let n_spans: u64 = scratch.spans.len()
+    if n_spans == 0u64 {
+        return
+    }
+    let f7: [Fast7Slot] = tok.flat7.view_of()
+    let f7_shift: u64 = tok.flat7_shift
+    let data_len: u64 = data.len
+
+    let pos: u64 = start_pos
+    let si: u64 = 0u64
+
+    while si + 4u64 <= n_spans {
+        let e0: u64 = scratch.spans[si]
+        let e1: u64 = scratch.spans[si + 1u64]
+        let e2: u64 = scratch.spans[si + 2u64]
+        let e3: u64 = scratch.spans[si + 3u64]
+        let l0: u64 = e0 - pos
+        let l1: u64 = e1 - e0
+        let l2: u64 = e2 - e1
+        let l3: u64 = e3 - e2
+        if e2 + 8u64 <= data_len && (((l0 - 1u64) | (l1 - 1u64) | (l2 - 1u64) | (l3 - 1u64)) < 7u64) {
+            let k0: u64 = (l0 << 56u64) | (std.bytes.load_u64_le(data, pos) & ((1u64 << (l0 << 3u64)) - 1u64))
+            let k1: u64 = (l1 << 56u64) | (std.bytes.load_u64_le(data, e0) & ((1u64 << (l1 << 3u64)) - 1u64))
+            let k2: u64 = (l2 << 56u64) | (std.bytes.load_u64_le(data, e1) & ((1u64 << (l2 << 3u64)) - 1u64))
+            let k3: u64 = (l3 << 56u64) | (std.bytes.load_u64_le(data, e2) & ((1u64 << (l3 << 3u64)) - 1u64))
+
+            let i0: u64 = (k0 * FIB_MUL) >> f7_shift
+            let i1: u64 = (k1 * FIB_MUL) >> f7_shift
+            let i2: u64 = (k2 * FIB_MUL) >> f7_shift
+            let i3: u64 = (k3 * FIB_MUL) >> f7_shift
+
+            // Keep the four independent loads ahead of the collision checks.
+            let s0: Fast7Slot = f7[i0]
+            let s1: Fast7Slot = f7[i1]
+            let s2: Fast7Slot = f7[i2]
+            let s3: Fast7Slot = f7[i3]
+
+            if s0.key == k0 {
+                out.push(s0.rank)
+            } else {
+                encode_flat7_cold(tok, data, pos, l0, k0, i0, mut scratch, mut out)
+            }
+            if s1.key == k1 {
+                out.push(s1.rank)
+            } else {
+                encode_flat7_cold(tok, data, e0, l1, k1, i1, mut scratch, mut out)
+            }
+            if s2.key == k2 {
+                out.push(s2.rank)
+            } else {
+                encode_flat7_cold(tok, data, e1, l2, k2, i2, mut scratch, mut out)
+            }
+            if s3.key == k3 {
+                out.push(s3.rank)
+            } else {
+                encode_flat7_cold(tok, data, e2, l3, k3, i3, mut scratch, mut out)
+            }
+            pos = e3
+            si += 4u64
+            continue
+        }
+
+        encode_piece(tok, data, pos, l0, mut scratch, mut out)
+        pos = e0
+        si += 1u64
+    }
+
+    while si < n_spans {
+        let end = scratch.spans[si]
+        encode_piece(tok, data, pos, end - pos, mut scratch, mut out)
+        pos = end
+        si += 1u64
+    }
+    scratch.spans.clear()
+}
+
+// A set bit marks the start of the next piece in this 64-byte block.
+@inline(always)
+@overflow(wrap)
+priv fn append_boundaries(mut spans: Vec<u64>, block: u64, mask: u64, start: u64) -> u64 {
+    let bits = mask
+    let pos = start
+    while bits != 0u64 {
+        let end = block + std.u64.trailing_zeros(bits)
+        if end > pos {
+            spans.push(end)
+            pos = end
+        }
+        bits &= bits - 1u64
+    }
+    pos
+}
+
+@inline(always)
+priv fn flush_if_full(tok: Tokenizer, bytes: [u8], start: u64, end: u64, mut scratch: Scratch, mut out: Vec<u32>) -> u64 {
+    if scratch.spans.len() < 1024u64 {
+        return start
+    }
+    encode_spans(tok, bytes, start, mut scratch, mut out)
+    end
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn encode_loop_cl100k(tok: Tokenizer, bytes: [u8], mut scratch: Scratch, mut out: Vec<u32>, max_digits: u64, eof_ws_first: bool) {
+    let n: u64 = bytes.len
+    let blk: u64 = 0u64
+    let tok_start: u64 = 0u64
+    let flush_start: u64 = 0u64
+    scratch.spans.clear()
+
+    let prev_L: u64 = 0u64
+    let prev_N: u64 = 0u64
+    let prev_P: u64 = 0u64
+    let prev_WS: u64 = 0u64
+    let prev_SP: u64 = 0u64
+    let prev_NL: u64 = 0u64
+    let prev_prefix_L: u64 = 0u64
+    let prev_sp_P: u64 = 0u64
+
+    let zero_v: simd<u8, 32> = std.simd.u8x32.splat(0u8)
+    let hi_v: simd<u8, 32> = std.simd.u8x32.splat(0x80u8)
+    let bit32_v: simd<u8, 32> = std.simd.u8x32.splat(32u8)
+    let sp_v: simd<u8, 32> = std.simd.u8x32.splat(' ')
+    let nl_v: simd<u8, 32> = std.simd.u8x32.splat('\n')
+    let cr_v: simd<u8, 32> = std.simd.u8x32.splat('\r')
+    let apos_v: simd<u8, 32> = std.simd.u8x32.splat('\'')
+
+    while blk + 64u64 <= n {
+        let v0: simd<u8, 32> = std.simd.u8x32.load(bytes, blk)
+        let v1: simd<u8, 32> = std.simd.u8x32.load(bytes, blk + 32u64)
+
+        let non_ascii: u32 = (((v0 | v1) & hi_v) != zero_v).bitmask()
+        let next_non_ascii: u32 = if blk + 64u64 < n && bytes[blk + 64u64] >= 0x80u8 { 1u32 } else { 0u32 }
+        if (non_ascii | next_non_ascii) != 0u32 {
+            let pos: u64 = tok_start
+            let target_end: u64 = blk + 64u64
+            while pos < target_end {
+                let end: u64 = next_cl100k_or_qwen(bytes, pos, max_digits, eof_ws_first)
+                scratch.spans.push(end)
+                pos = end
+            }
+            tok_start = pos
+            blk = pos
+            flush_start = flush_if_full(tok, bytes, flush_start, tok_start, mut scratch, mut out)
+            prev_L = 0u64; prev_N = 0u64; prev_P = 0u64; prev_WS = 0u64
+            prev_SP = 0u64; prev_NL = 0u64; prev_prefix_L = 0u64; prev_sp_P = 0u64
+            continue
+        }
+
+        let lo0: simd<u8, 32> = v0 | bit32_v
+        let lo1: simd<u8, 32> = v1 | bit32_v
+        let l_mask: u64 = std.simd.u8x32.in_range(lo0, 'a', 'z').bitmask().to_u64()
+            | (std.simd.u8x32.in_range(lo1, 'a', 'z').bitmask().to_u64() << 32u64)
+        let n_mask: u64 = std.simd.u8x32.in_range(v0, '0', '9').bitmask().to_u64()
+            | (std.simd.u8x32.in_range(v1, '0', '9').bitmask().to_u64() << 32u64)
+        let sp_mask: u64 = (v0 == sp_v).bitmask().to_u64()
+            | ((v1 == sp_v).bitmask().to_u64() << 32u64)
+        let nl_mask: u64 = ((v0 == nl_v) | (v0 == cr_v)).bitmask().to_u64()
+            | (((v1 == nl_v) | (v1 == cr_v)).bitmask().to_u64() << 32u64)
+        let ws_mask: u64 = sp_mask
+            | std.simd.u8x32.in_range(v0, 9u8, 13u8).bitmask().to_u64()
+            | (std.simd.u8x32.in_range(v1, 9u8, 13u8).bitmask().to_u64() << 32u64)
+        let p_mask: u64 = (l_mask | n_mask | ws_mask) ^ 0xFFFF_FFFF_FFFF_FFFFu64
+        let apos_mask: u64 = (v0 == apos_v).bitmask().to_u64()
+            | ((v1 == apos_v).bitmask().to_u64() << 32u64)
+
+        let bk_WS: u64 = (ws_mask << 1u64) | prev_WS
+        let bk_NL: u64 = (nl_mask << 1u64) | prev_NL
+        let ws_no_nl: u64 = ws_mask & (nl_mask ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+        let bk_ws_no_nl: u64 = bk_WS & (bk_NL ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+        let nl_ws_tail: u64 = if nl_mask != 0u64 { ws_no_nl >> 63u64 } else { 0u64 }
+        let complex_nl: u64 = (nl_mask & bk_ws_no_nl) | (nl_mask >> 63u64) | nl_ws_tail
+        let long_dig: u64 = if max_digits == 1u64 {
+            0u64
+        } else {
+            (n_mask & (n_mask << 1u64) & (n_mask << 2u64) & (n_mask << 3u64)) | ((prev_N & n_mask) & 1u64)
+        }
+        let apos_tail: u64 = apos_mask >> 61u64
+        if (complex_nl | long_dig | apos_tail) != 0u64 {
+            let pos: u64 = tok_start
+            let target_end: u64 = blk + 64u64
+            while pos < target_end {
+                let end: u64 = next_cl100k_or_qwen(bytes, pos, max_digits, eof_ws_first)
+                scratch.spans.push(end)
+                pos = end
+            }
+            tok_start = pos
+            blk = pos
+            flush_start = flush_if_full(tok, bytes, flush_start, tok_start, mut scratch, mut out)
+            prev_L = 0u64; prev_N = 0u64; prev_P = 0u64; prev_WS = 0u64
+            prev_SP = 0u64; prev_NL = 0u64; prev_prefix_L = 0u64; prev_sp_P = 0u64
+            continue
+        }
+
+        let next_L: u64 = 0u64
+        let next_P: u64 = 0u64
+        let next_non_ws: u64 = 0u64
+        if blk + 64u64 < n {
+            let nb: u8 = bytes[blk + 64u64]
+            let nlo: u8 = nb | 32u8
+            if nlo >= 'a' && nlo <= 'z' {
+                next_L = 1u64
+                next_non_ws = 1u64
+            } else if nb >= '0' && nb <= '9' {
+                next_non_ws = 1u64
+            } else if !(nb == ' ' || (nb >= 9u8 && nb <= 13u8)) {
+                next_P = 1u64
+                next_non_ws = 1u64
+            }
+        }
+
+        let bk_L: u64 = (l_mask << 1u64) | prev_L
+        let bk_N: u64 = (n_mask << 1u64) | prev_N
+        let bk_P: u64 = (p_mask << 1u64) | prev_P
+        let bk_SP: u64 = (sp_mask << 1u64) | prev_SP
+        let not_ws: u64 = ws_mask ^ 0xFFFF_FFFF_FFFF_FFFFu64
+        let fw_L: u64 = (l_mask >> 1u64) | (next_L << 63u64)
+        let fw_P: u64 = (p_mask >> 1u64) | (next_P << 63u64)
+        let fw_non_ws: u64 = (not_ws >> 1u64) | (next_non_ws << 63u64)
+
+        let p_prefix_L: u64 = p_mask & (bk_P ^ 0xFFFF_FFFF_FFFF_FFFFu64) & (bk_SP ^ 0xFFFF_FFFF_FFFF_FFFFu64) & fw_L
+        let ws_prefix_L: u64 = ws_no_nl & fw_L
+        let prefix_L: u64 = p_prefix_L | ws_prefix_L
+        let bk_prefix_L: u64 = (prefix_L << 1u64) | prev_prefix_L
+        let sp_prefix_P: u64 = sp_mask & fw_P
+        let bk_sp_P: u64 = (sp_prefix_P << 1u64) | prev_sp_P
+
+        let st_L: u64 = l_mask & (bk_L ^ 0xFFFF_FFFF_FFFF_FFFFu64) & (bk_prefix_L ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+        let st_N: u64 = if max_digits == 1u64 { n_mask } else { n_mask & (bk_N ^ 0xFFFF_FFFF_FFFF_FFFFu64) }
+        let st_P: u64 = p_mask & (bk_P ^ 0xFFFF_FFFF_FFFF_FFFFu64) & (bk_sp_P ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+        let st_WS: u64 = (ws_no_nl & (bk_ws_no_nl ^ 0xFFFF_FFFF_FFFF_FFFFu64)) | (ws_no_nl & fw_non_ws)
+        let st_NL: u64 = nl_mask & (bk_P ^ 0xFFFF_FFFF_FFFF_FFFFu64) & (bk_NL ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+        let starts: u64 = st_L | st_N | st_P | st_WS | st_NL
+
+        if apos_mask != 0u64 {
+            let c_base: u64 = apos_mask & (bk_P ^ 0xFFFF_FFFF_FFFF_FFFFu64) & (bk_SP ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+            if c_base != 0u64 {
+                let s_v: simd<u8, 32> = std.simd.u8x32.splat('s')
+                let d_v: simd<u8, 32> = std.simd.u8x32.splat('d')
+                let m_v: simd<u8, 32> = std.simd.u8x32.splat('m')
+                let t_v: simd<u8, 32> = std.simd.u8x32.splat('t')
+                let l_v: simd<u8, 32> = std.simd.u8x32.splat('l')
+                let v_v: simd<u8, 32> = std.simd.u8x32.splat('v')
+                let r_v: simd<u8, 32> = std.simd.u8x32.splat('r')
+                let e_v: simd<u8, 32> = std.simd.u8x32.splat('e')
+                let sdmt: u64 = ((lo0 == s_v) | (lo0 == d_v) | (lo0 == m_v) | (lo0 == t_v)).bitmask().to_u64()
+                    | (((lo1 == s_v) | (lo1 == d_v) | (lo1 == m_v) | (lo1 == t_v)).bitmask().to_u64() << 32u64)
+                let lm: u64 = (lo0 == l_v).bitmask().to_u64() | ((lo1 == l_v).bitmask().to_u64() << 32u64)
+                let vm: u64 = (lo0 == v_v).bitmask().to_u64() | ((lo1 == v_v).bitmask().to_u64() << 32u64)
+                let rm: u64 = (lo0 == r_v).bitmask().to_u64() | ((lo1 == r_v).bitmask().to_u64() << 32u64)
+                let em: u64 = (lo0 == e_v).bitmask().to_u64() | ((lo1 == e_v).bitmask().to_u64() << 32u64)
+                let contr2: u64 = c_base & (sdmt >> 1u64)
+                let contr3: u64 = c_base & (((lm >> 1u64) & (lm >> 2u64)) | ((vm >> 1u64) & (em >> 2u64)) | ((rm >> 1u64) & (em >> 2u64)))
+                let contr: u64 = contr2 | contr3
+                starts &= ((contr << 1u64) | (contr3 << 2u64)) ^ 0xFFFF_FFFF_FFFF_FFFFu64
+                starts |= (contr2 << 2u64) | (contr3 << 3u64)
+            }
+        }
+
+        tok_start = append_boundaries(mut scratch.spans, blk, starts, tok_start)
+        flush_start = flush_if_full(tok, bytes, flush_start, tok_start, mut scratch, mut out)
+
+        prev_L = l_mask >> 63u64
+        prev_N = n_mask >> 63u64
+        prev_P = p_mask >> 63u64
+        prev_WS = ws_mask >> 63u64
+        prev_SP = sp_mask >> 63u64
+        prev_NL = nl_mask >> 63u64
+        prev_prefix_L = prefix_L >> 63u64
+        prev_sp_P = sp_prefix_P >> 63u64
+        blk += 64u64
+    }
+
+    let pos: u64 = tok_start
+    while pos < n {
+        let end: u64 = next_cl100k_or_qwen(bytes, pos, max_digits, eof_ws_first)
+        scratch.spans.push(end)
+        pos = end
+    }
+    encode_spans(tok, bytes, flush_start, mut scratch, mut out)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn encode_loop_o200k(tok: Tokenizer, bytes: [u8], mut scratch: Scratch, mut out: Vec<u32>) {
+    let n: u64 = bytes.len
+    let blk: u64 = 0u64
+    let tok_start: u64 = 0u64
+    let flush_start: u64 = 0u64
+    scratch.spans.clear()
+
+    let prev_L: u64 = 0u64
+    let prev_LO: u64 = 0u64
+    let prev_N: u64 = 0u64
+    let prev_P: u64 = 0u64
+    let prev_WS: u64 = 0u64
+    let prev_SP: u64 = 0u64
+    let prev_NL: u64 = 0u64
+    let prev_prefix_L: u64 = 0u64
+    let prev_sp_P: u64 = 0u64
+
+    let zero_v: simd<u8, 32> = std.simd.u8x32.splat(0u8)
+    let hi_v: simd<u8, 32> = std.simd.u8x32.splat(0x80u8)
+    let sp_v: simd<u8, 32> = std.simd.u8x32.splat(' ')
+    let nl_v: simd<u8, 32> = std.simd.u8x32.splat('\n')
+    let cr_v: simd<u8, 32> = std.simd.u8x32.splat('\r')
+    let apos_v: simd<u8, 32> = std.simd.u8x32.splat('\'')
+    let slash_v: simd<u8, 32> = std.simd.u8x32.splat('/')
+
+    while blk + 64u64 <= n {
+        let v0: simd<u8, 32> = std.simd.u8x32.load(bytes, blk)
+        let v1: simd<u8, 32> = std.simd.u8x32.load(bytes, blk + 32u64)
+
+        let non_ascii: u32 = (((v0 | v1) & hi_v) != zero_v).bitmask()
+        let has_apos: u32 = ((v0 == apos_v) | (v1 == apos_v)).bitmask()
+        let next_non_ascii: u32 = if blk + 64u64 < n && bytes[blk + 64u64] >= 0x80u8 { 1u32 } else { 0u32 }
+        if (non_ascii | has_apos | next_non_ascii) != 0u32 {
+            let pos: u64 = tok_start
+            let target_end: u64 = blk + 64u64
+            while pos < target_end {
+                let end: u64 = next_o200k(bytes, pos)
+                scratch.spans.push(end)
+                pos = end
+            }
+            tok_start = pos
+            blk = pos
+            flush_start = flush_if_full(tok, bytes, flush_start, tok_start, mut scratch, mut out)
+            prev_L = 0u64; prev_LO = 0u64; prev_N = 0u64; prev_P = 0u64; prev_WS = 0u64
+            prev_SP = 0u64; prev_NL = 0u64; prev_prefix_L = 0u64; prev_sp_P = 0u64
+            continue
+        }
+
+        let lo_mask: u64 = std.simd.u8x32.in_range(v0, 'a', 'z').bitmask().to_u64()
+            | (std.simd.u8x32.in_range(v1, 'a', 'z').bitmask().to_u64() << 32u64)
+        let up_mask: u64 = std.simd.u8x32.in_range(v0, 'A', 'Z').bitmask().to_u64()
+            | (std.simd.u8x32.in_range(v1, 'A', 'Z').bitmask().to_u64() << 32u64)
+        let l_mask: u64 = lo_mask | up_mask
+        let n_mask: u64 = std.simd.u8x32.in_range(v0, '0', '9').bitmask().to_u64()
+            | (std.simd.u8x32.in_range(v1, '0', '9').bitmask().to_u64() << 32u64)
+        let sp_mask: u64 = (v0 == sp_v).bitmask().to_u64()
+            | ((v1 == sp_v).bitmask().to_u64() << 32u64)
+        let nl_mask: u64 = ((v0 == nl_v) | (v0 == cr_v)).bitmask().to_u64()
+            | (((v1 == nl_v) | (v1 == cr_v)).bitmask().to_u64() << 32u64)
+        let ws_mask: u64 = sp_mask
+            | std.simd.u8x32.in_range(v0, 9u8, 13u8).bitmask().to_u64()
+            | (std.simd.u8x32.in_range(v1, 9u8, 13u8).bitmask().to_u64() << 32u64)
+        let p_mask: u64 = (l_mask | n_mask | ws_mask) ^ 0xFFFF_FFFF_FFFF_FFFFu64
+
+        let bk_WS: u64 = (ws_mask << 1u64) | prev_WS
+        let bk_NL: u64 = (nl_mask << 1u64) | prev_NL
+        let ws_no_nl: u64 = ws_mask & (nl_mask ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+        let bk_ws_no_nl: u64 = bk_WS & (bk_NL ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+        let slash_mask: u64 = (v0 == slash_v).bitmask().to_u64() | ((v1 == slash_v).bitmask().to_u64() << 32u64)
+        let nl_ws_tail: u64 = if nl_mask != 0u64 { ws_no_nl >> 63u64 } else { 0u64 }
+        let complex_nl: u64 = (nl_mask & bk_ws_no_nl) | (nl_mask >> 63u64) | nl_ws_tail | (slash_mask & bk_NL)
+        let long_dig: u64 = (n_mask & (n_mask << 1u64) & (n_mask << 2u64) & (n_mask << 3u64)) | ((prev_N & n_mask) & 1u64)
+        if (complex_nl | long_dig) != 0u64 {
+            let pos: u64 = tok_start
+            let target_end: u64 = blk + 64u64
+            while pos < target_end {
+                let end: u64 = next_o200k(bytes, pos)
+                scratch.spans.push(end)
+                pos = end
+            }
+            tok_start = pos
+            blk = pos
+            flush_start = flush_if_full(tok, bytes, flush_start, tok_start, mut scratch, mut out)
+            prev_L = 0u64; prev_LO = 0u64; prev_N = 0u64; prev_P = 0u64; prev_WS = 0u64
+            prev_SP = 0u64; prev_NL = 0u64; prev_prefix_L = 0u64; prev_sp_P = 0u64
+            continue
+        }
+
+        let next_L: u64 = 0u64
+        let next_P: u64 = 0u64
+        let next_non_ws: u64 = 0u64
+        if blk + 64u64 < n {
+            let nb: u8 = bytes[blk + 64u64]
+            let nlo: u8 = nb | 32u8
+            if nlo >= 'a' && nlo <= 'z' {
+                next_L = 1u64
+                next_non_ws = 1u64
+            } else if nb >= '0' && nb <= '9' {
+                next_non_ws = 1u64
+            } else if !(nb == ' ' || (nb >= 9u8 && nb <= 13u8)) {
+                next_P = 1u64
+                next_non_ws = 1u64
+            }
+        }
+
+        let bk_L: u64 = (l_mask << 1u64) | prev_L
+        let bk_LO: u64 = (lo_mask << 1u64) | prev_LO
+        let bk_N: u64 = (n_mask << 1u64) | prev_N
+        let bk_P: u64 = (p_mask << 1u64) | prev_P
+        let bk_SP: u64 = (sp_mask << 1u64) | prev_SP
+        let not_ws: u64 = ws_mask ^ 0xFFFF_FFFF_FFFF_FFFFu64
+        let fw_L: u64 = (l_mask >> 1u64) | (next_L << 63u64)
+        let fw_P: u64 = (p_mask >> 1u64) | (next_P << 63u64)
+        let fw_non_ws: u64 = (not_ws >> 1u64) | (next_non_ws << 63u64)
+
+        let p_prefix_L: u64 = p_mask & (bk_P ^ 0xFFFF_FFFF_FFFF_FFFFu64) & (bk_SP ^ 0xFFFF_FFFF_FFFF_FFFFu64) & fw_L
+        let ws_prefix_L: u64 = ws_no_nl & fw_L
+        let prefix_L: u64 = p_prefix_L | ws_prefix_L
+        let bk_prefix_L: u64 = (prefix_L << 1u64) | prev_prefix_L
+        let sp_prefix_P: u64 = sp_mask & fw_P
+        let bk_sp_P: u64 = (sp_prefix_P << 1u64) | prev_sp_P
+
+        let st_L: u64 = (l_mask & (bk_L ^ 0xFFFF_FFFF_FFFF_FFFFu64) & (bk_prefix_L ^ 0xFFFF_FFFF_FFFF_FFFFu64)) | (up_mask & bk_LO)
+        let st_N: u64 = n_mask & (bk_N ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+        let st_P: u64 = p_mask & (bk_P ^ 0xFFFF_FFFF_FFFF_FFFFu64) & (bk_sp_P ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+        let st_WS: u64 = (ws_no_nl & (bk_ws_no_nl ^ 0xFFFF_FFFF_FFFF_FFFFu64)) | (ws_no_nl & fw_non_ws)
+        let st_NL: u64 = nl_mask & (bk_P ^ 0xFFFF_FFFF_FFFF_FFFFu64) & (bk_NL ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+        let starts: u64 = st_L | st_N | st_P | st_WS | st_NL
+
+        tok_start = append_boundaries(mut scratch.spans, blk, starts, tok_start)
+        flush_start = flush_if_full(tok, bytes, flush_start, tok_start, mut scratch, mut out)
+
+        prev_L = l_mask >> 63u64
+        prev_LO = lo_mask >> 63u64
+        prev_N = n_mask >> 63u64
+        prev_P = p_mask >> 63u64
+        prev_WS = ws_mask >> 63u64
+        prev_SP = sp_mask >> 63u64
+        prev_NL = nl_mask >> 63u64
+        prev_prefix_L = prefix_L >> 63u64
+        prev_sp_P = sp_prefix_P >> 63u64
+        blk += 64u64
+    }
+
+    let pos: u64 = tok_start
+    while pos < n {
+        let end: u64 = next_o200k(bytes, pos)
+        scratch.spans.push(end)
+        pos = end
+    }
+    encode_spans(tok, bytes, flush_start, mut scratch, mut out)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn encode_loop_r50k(tok: Tokenizer, bytes: [u8], mut scratch: Scratch, mut out: Vec<u32>) {
+    let n: u64 = bytes.len
+    let blk: u64 = 0u64
+    let tok_start: u64 = 0u64
+    let flush_start: u64 = 0u64
+    scratch.spans.clear()
+
+    let prev_L: u64 = 0u64
+    let prev_N: u64 = 0u64
+    let prev_P: u64 = 0u64
+    let prev_WS: u64 = 0u64
+    let prev_SP: u64 = 0u64
+
+    let zero_v: simd<u8, 32> = std.simd.u8x32.splat(0u8)
+    let hi_v: simd<u8, 32> = std.simd.u8x32.splat(0x80u8)
+    let bit32_v: simd<u8, 32> = std.simd.u8x32.splat(32u8)
+    let sp_v: simd<u8, 32> = std.simd.u8x32.splat(' ')
+    let apos_v: simd<u8, 32> = std.simd.u8x32.splat('\'')
+
+    while blk + 64u64 <= n {
+        let v0: simd<u8, 32> = std.simd.u8x32.load(bytes, blk)
+        let v1: simd<u8, 32> = std.simd.u8x32.load(bytes, blk + 32u64)
+
+        let non_ascii: u32 = (((v0 | v1) & hi_v) != zero_v).bitmask()
+        let apos_mask: u64 = (v0 == apos_v).bitmask().to_u64()
+            | ((v1 == apos_v).bitmask().to_u64() << 32u64)
+        if non_ascii != 0u32 || (apos_mask >> 61u64) != 0u64 {
+            let pos: u64 = tok_start
+            let target_end: u64 = blk + 64u64
+            while pos < target_end {
+                let end: u64 = next_r50k(bytes, pos)
+                scratch.spans.push(end)
+                pos = end
+            }
+            tok_start = pos
+            blk = pos
+            flush_start = flush_if_full(tok, bytes, flush_start, tok_start, mut scratch, mut out)
+            prev_L = 0u64
+            prev_N = 0u64
+            prev_P = 0u64
+            prev_WS = 0u64
+            prev_SP = 0u64
+            continue
+        }
+
+        let lo0: simd<u8, 32> = v0 | bit32_v
+        let lo1: simd<u8, 32> = v1 | bit32_v
+        let l_mask: u64 = std.simd.u8x32.in_range(lo0, 'a', 'z').bitmask().to_u64()
+            | (std.simd.u8x32.in_range(lo1, 'a', 'z').bitmask().to_u64() << 32u64)
+        let n_mask: u64 = std.simd.u8x32.in_range(v0, '0', '9').bitmask().to_u64()
+            | (std.simd.u8x32.in_range(v1, '0', '9').bitmask().to_u64() << 32u64)
+        let sp_mask: u64 = (v0 == sp_v).bitmask().to_u64()
+            | ((v1 == sp_v).bitmask().to_u64() << 32u64)
+        let ws_mask: u64 = sp_mask
+            | std.simd.u8x32.in_range(v0, 9u8, 13u8).bitmask().to_u64()
+            | (std.simd.u8x32.in_range(v1, 9u8, 13u8).bitmask().to_u64() << 32u64)
+        let p_mask: u64 = (l_mask | n_mask | ws_mask) ^ 0xFFFF_FFFF_FFFF_FFFFu64
+
+        let next_non_ws: u64 = if blk + 64u64 < n {
+            let nb: u8 = bytes[blk + 64u64]
+            if nb < 0x80u8 {
+                if nb == ' ' || (nb >= 9u8 && nb <= 13u8) { 0u64 } else { 1u64 }
+            } else {
+                let (cp, _) = decode_utf8(bytes, blk + 64u64)
+                if is_space_cat(cat_cp(cp)) { 0u64 } else { 1u64 }
+            }
+        } else {
+            0u64
+        }
+
+        let bk_L: u64 = (l_mask << 1u64) | prev_L
+        let bk_N: u64 = (n_mask << 1u64) | prev_N
+        let bk_P: u64 = (p_mask << 1u64) | prev_P
+        let bk_WS: u64 = (ws_mask << 1u64) | prev_WS
+        let bk_SP: u64 = (sp_mask << 1u64) | prev_SP
+        let not_ws: u64 = ws_mask ^ 0xFFFF_FFFF_FFFF_FFFFu64
+        let fw_non_ws: u64 = (not_ws >> 1u64) | (next_non_ws << 63u64)
+
+        let st_L: u64 = l_mask & (bk_L ^ 0xFFFF_FFFF_FFFF_FFFFu64) & (bk_SP ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+        let st_N: u64 = n_mask & (bk_N ^ 0xFFFF_FFFF_FFFF_FFFFu64) & (bk_SP ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+        let st_P: u64 = p_mask & (bk_P ^ 0xFFFF_FFFF_FFFF_FFFFu64) & (bk_SP ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+        let st_WS: u64 = (ws_mask & (bk_WS ^ 0xFFFF_FFFF_FFFF_FFFFu64)) | (ws_mask & fw_non_ws)
+        let starts: u64 = st_L | st_N | st_P | st_WS
+
+        if apos_mask != 0u64 {
+            let c_base: u64 = apos_mask & (bk_P ^ 0xFFFF_FFFF_FFFF_FFFFu64) & (bk_SP ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+            if c_base != 0u64 {
+                let s_v: simd<u8, 32> = std.simd.u8x32.splat('s')
+                let d_v: simd<u8, 32> = std.simd.u8x32.splat('d')
+                let m_v: simd<u8, 32> = std.simd.u8x32.splat('m')
+                let t_v: simd<u8, 32> = std.simd.u8x32.splat('t')
+                let l_v: simd<u8, 32> = std.simd.u8x32.splat('l')
+                let v_v: simd<u8, 32> = std.simd.u8x32.splat('v')
+                let r_v: simd<u8, 32> = std.simd.u8x32.splat('r')
+                let e_v: simd<u8, 32> = std.simd.u8x32.splat('e')
+                let sdmt: u64 = ((v0 == s_v) | (v0 == d_v) | (v0 == m_v) | (v0 == t_v)).bitmask().to_u64()
+                    | (((v1 == s_v) | (v1 == d_v) | (v1 == m_v) | (v1 == t_v)).bitmask().to_u64() << 32u64)
+                let lm: u64 = (v0 == l_v).bitmask().to_u64() | ((v1 == l_v).bitmask().to_u64() << 32u64)
+                let vm: u64 = (v0 == v_v).bitmask().to_u64() | ((v1 == v_v).bitmask().to_u64() << 32u64)
+                let rm: u64 = (v0 == r_v).bitmask().to_u64() | ((v1 == r_v).bitmask().to_u64() << 32u64)
+                let em: u64 = (v0 == e_v).bitmask().to_u64() | ((v1 == e_v).bitmask().to_u64() << 32u64)
+                let contr2: u64 = c_base & (sdmt >> 1u64)
+                let contr3: u64 = c_base & (((lm >> 1u64) & (lm >> 2u64)) | ((vm >> 1u64) & (em >> 2u64)) | ((rm >> 1u64) & (em >> 2u64)))
+                let contr: u64 = contr2 | contr3
+                starts &= ((contr << 1u64) | (contr3 << 2u64)) ^ 0xFFFF_FFFF_FFFF_FFFFu64
+                starts |= (contr2 << 2u64) | (contr3 << 3u64)
+            }
+        }
+
+        tok_start = append_boundaries(mut scratch.spans, blk, starts, tok_start)
+        flush_start = flush_if_full(tok, bytes, flush_start, tok_start, mut scratch, mut out)
+
+        prev_L = l_mask >> 63u64
+        prev_N = n_mask >> 63u64
+        prev_P = p_mask >> 63u64
+        prev_WS = ws_mask >> 63u64
+        prev_SP = sp_mask >> 63u64
+        blk += 64u64
+    }
+
+    let pos: u64 = tok_start
+    while pos < n {
+        let end: u64 = next_r50k(bytes, pos)
+        scratch.spans.push(end)
+        pos = end
+    }
+    encode_spans(tok, bytes, flush_start, mut scratch, mut out)
+}

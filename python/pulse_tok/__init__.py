@@ -26,18 +26,6 @@ _STATUS_BUFFER_TOO_SMALL = -2
 _STATUS_INVALID_ARG = -3
 _STATUS_UNKNOWN_TOKEN = -4
 
-_KIND_MAP: Dict[str, int] = {
-    "r50k_base": 0,
-    "p50k_base": 0,
-    "gpt2": 0,
-    "cl100k_base": 1,
-    "o200k_base": 2,
-    "qwen2": 3,
-    "qwen2.5": 3,
-    "llama3": 4,
-    "p50k_edit": 5,
-}
-
 # Official OpenAI .tiktoken URLs and pinned SHA-256 digests (same as tiktoken_ext.openai_public).
 _OFFICIAL_VOCABS: Dict[str, Tuple[str, str, Dict[str, int], int]] = {
     "cl100k_base": (
@@ -131,11 +119,10 @@ def _load_cdll() -> ctypes.CDLL:
     c_u32_p = ctypes.POINTER(ctypes.c_uint32)
     c_u64_p = ctypes.POINTER(ctypes.c_uint64)
 
-    lib.pulse_load_tiktoken.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32]
-    lib.pulse_load_tiktoken.restype = ctypes.c_uint64
-
-    lib.pulse_load_hf_json.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32]
-    lib.pulse_load_hf_json.restype = ctypes.c_uint64
+    lib.pulse_load.argtypes = [
+        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint32
+    ]
+    lib.pulse_load.restype = ctypes.c_uint64
 
     lib.pulse_free.argtypes = [ctypes.c_uint64]
     lib.pulse_free.restype = None
@@ -146,27 +133,17 @@ def _load_cdll() -> ctypes.CDLL:
     lib.pulse_clear_cache.argtypes = [ctypes.c_uint64]
     lib.pulse_clear_cache.restype = ctypes.c_int32
 
-    lib.pulse_encode_ordinary.argtypes = [
+    lib.pulse_encode.argtypes = [
         ctypes.c_uint64,
         ctypes.c_void_p,
         ctypes.c_size_t,
+        ctypes.c_uint32,
         c_u32_p,
         ctypes.c_size_t,
         c_u64_p,
         ctypes.c_size_t,
     ]
-    lib.pulse_encode_ordinary.restype = ctypes.c_int32
-
-    lib.pulse_encode_with_special.argtypes = [
-        ctypes.c_uint64,
-        ctypes.c_void_p,
-        ctypes.c_size_t,
-        c_u32_p,
-        ctypes.c_size_t,
-        c_u64_p,
-        ctypes.c_size_t,
-    ]
-    lib.pulse_encode_with_special.restype = ctypes.c_int32
+    lib.pulse_encode.restype = ctypes.c_int32
 
     lib.pulse_copy_last_tokens.argtypes = [
         ctypes.c_uint64,
@@ -317,8 +294,9 @@ class Encoding:
     def _encode_raw_locked(self, raw: Union[bytes, bytearray, memoryview], with_special: bool) -> int:
         lib = _lib()
         ptr, length, _keep = _bytes_ptr(raw)
-        fn = lib.pulse_encode_with_special if with_special else lib.pulse_encode_ordinary
-        st = fn(self._handle, ptr, length, self._tok_buf, self._tok_cap, self._out_len, 1)
+        st = lib.pulse_encode(
+            self._handle, ptr, length, with_special, self._tok_buf, self._tok_cap, self._out_len, 1
+        )
         if st == _STATUS_BUFFER_TOO_SMALL:
             needed = int(self._out_len[0])
             self._ensure_tok_buf(needed)
@@ -497,28 +475,24 @@ def _download_verified(url: str, expected_sha256: str, dest: str) -> None:
         raise
 
 
+def _load_vocab(data: bytes, name: str, *, hf_json: bool) -> int:
+    encoding = name.encode("utf-8")
+    return _lib().pulse_load(data, len(data), encoding, len(encoding), hf_json)
+
+
 def from_tiktoken_file(path: str, name: str = "cl100k_base") -> Encoding:
-    kind = _KIND_MAP.get(name)
-    if kind is None:
-        raise ValueError(f"Unknown encoding {name!r}; expected one of {sorted(_KIND_MAP)}")
     with open(path, "rb") as f:
-        data = f.read()
-    ptr, length, _keep = _bytes_ptr(data)
-    handle = _lib().pulse_load_tiktoken(ptr, length, kind)
-    meta = _OFFICIAL_VOCABS.get(name)
+        handle = _load_vocab(f.read(), name, hf_json=False)
+    meta = _OFFICIAL_VOCABS.get("r50k_base" if name == "gpt2" else name)
     specials = meta[2] if meta else {}
     eot = meta[3] if meta else None
     return Encoding(name, handle, special_tokens=specials, eot_token=eot)
 
 
 def from_hf_json(path: str, name: str = "qwen2.5") -> Encoding:
-    kind = _KIND_MAP.get(name)
-    if kind is None:
-        raise ValueError(f"Unknown encoding {name!r}; expected one of {sorted(_KIND_MAP)}")
     with open(path, "rb") as f:
         data = f.read()
-    ptr, length, _keep = _bytes_ptr(data)
-    handle = _lib().pulse_load_hf_json(ptr, length, kind)
+    handle = _load_vocab(data, name, hf_json=True)
     # Extract special tokens metadata for `allowed_special` / `disallowed_special` parity
     import json
 

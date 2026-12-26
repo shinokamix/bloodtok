@@ -16,11 +16,15 @@ const vocabBytes = fs.readFileSync(path.join(root, "bench/vocabs/cl100k_base.tik
 const vPtr = e.blood_alloc(vocabBytes.length, 16) >>> 0;
 new Uint8Array(e.memory.buffer, vPtr, vocabBytes.length).set(vocabBytes);
 
+const name = new TextEncoder().encode("cl100k_base");
+const namePtr = e.blood_alloc(name.length, 1) >>> 0;
+new Uint8Array(e.memory.buffer, namePtr, name.length).set(name);
 const t0 = performance.now();
-const handle = e.pulse_load_tiktoken(vPtr, vocabBytes.length, 1);
+const handle = e.pulse_load(vPtr, vocabBytes.length, namePtr, name.length, 0);
 const loadMs = performance.now() - t0;
 e.blood_free(vPtr, vocabBytes.length);
-if (handle === 0n) throw new Error("pulse_load_tiktoken returned 0");
+e.blood_free(namePtr, name.length);
+if (handle === 0n) throw new Error("pulse_load returned 0");
 console.log(`Loaded cl100k_base in WASM in ${loadMs.toFixed(1)} ms`);
 
 const corpusPath = path.join(root, "bench/corpora/tokbench/english.txt");
@@ -32,13 +36,17 @@ const dstCap = 2_000_000;
 const dPtr = e.blood_alloc(dstCap * 4, 16) >>> 0;
 const lenPtr = e.blood_alloc(8, 8) >>> 0;
 
+function readLength() {
+  return Number(new BigUint64Array(e.memory.buffer, lenPtr, 1)[0]);
+}
+
 function runEncode(cold) {
   if (cold) e.pulse_clear_cache(handle);
   const s0 = performance.now();
-  const st = e.pulse_encode_ordinary(handle, tPtr, sampleText.length, dPtr, dstCap, lenPtr, 1);
+  const st = e.pulse_encode(handle, tPtr, sampleText.length, 0, dPtr, dstCap, lenPtr, 1);
   const dt = performance.now() - s0;
-  if (st !== 0) throw new Error(`pulse_encode_ordinary status=${st}`);
-  const n = Number(new BigUint64Array(e.memory.buffer, lenPtr, 1)[0]);
+  if (st !== 0) throw new Error(`pulse_encode status=${st}`);
+  const n = readLength();
   return { n, dt };
 }
 
@@ -62,13 +70,22 @@ for (const cold of [true, false]) {
 const snippet = new TextEncoder().encode("Hello, Blood WASM! Привет 🚀 亚洲AV 12345");
 const sPtr = e.blood_alloc(snippet.length, 16) >>> 0;
 new Uint8Array(e.memory.buffer, sPtr, snippet.length).set(snippet);
-const stEnc = e.pulse_encode_ordinary(handle, sPtr, snippet.length, dPtr, dstCap, lenPtr, 1);
-if (stEnc !== 0) throw new Error(`encode status=${stEnc}`);
-const sn = Number(new BigUint64Array(e.memory.buffer, lenPtr, 1)[0]);
+// A count on the same handle must leave the pending encode result intact.
+const stEnc = e.pulse_encode(handle, sPtr, snippet.length, 0, dPtr, 1, lenPtr, 1);
+if (stEnc !== -2) throw new Error(`expected a short buffer, got ${stEnc}`);
+const sn = readLength();
+const stCount = e.pulse_count_ordinary(handle, sPtr, 1, lenPtr, 1);
+if (stCount !== 0 || readLength() !== 1) {
+  throw new Error("Expected one token for the first byte");
+}
+const stCopy = e.pulse_copy_last_tokens(handle, dPtr, dstCap, lenPtr, 1);
+if (stCopy !== 0 || readLength() !== sn) {
+  throw new Error("Count overwrote the pending encode result");
+}
 const outPtr = e.blood_alloc(256, 16) >>> 0;
 const stDec = e.pulse_decode(handle, dPtr, sn, outPtr, 256, lenPtr, 1);
 if (stDec !== 0) throw new Error(`decode status=${stDec}`);
-const decLen = Number(new BigUint64Array(e.memory.buffer, lenPtr, 1)[0]);
+const decLen = readLength();
 const decoded = new TextDecoder().decode(new Uint8Array(e.memory.buffer, outPtr, decLen));
 if (decoded !== "Hello, Blood WASM! Привет 🚀 亚洲AV 12345") {
   throw new Error(`Roundtrip mismatch: ${decoded}`);

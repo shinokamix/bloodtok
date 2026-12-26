@@ -246,7 +246,7 @@ priv fn scan_ws_end(bytes: [u8], pos: u64, eof_ws_first: bool, split_nl: bool) -
 /// and `qwen2` (`max_digits=1`, `eof_ws_first=false`).
 @inline
 @overflow(wrap)
-pub fn next_cl100k_or_qwen(bytes: [u8], pos: u64, max_digits: u64, eof_ws_first: bool) -> u64 {
+priv fn next_cl100k_or_qwen(bytes: [u8], pos: u64, max_digits: u64, eof_ws_first: bool) -> u64 {
     let n: u64 = bytes.len
     let b0: u8 = bytes[pos]
 
@@ -428,7 +428,7 @@ priv fn scan_o200k_word(bytes: [u8], start: u64) -> u64 {
 
 @inline
 @overflow(wrap)
-pub fn next_o200k(bytes: [u8], pos: u64) -> u64 {
+priv fn next_o200k(bytes: [u8], pos: u64) -> u64 {
     let n: u64 = bytes.len
     let b0: u8 = bytes[pos]
 
@@ -514,7 +514,7 @@ pub fn next_o200k(bytes: [u8], pos: u64) -> u64 {
 
 @inline
 @overflow(wrap)
-pub fn next_r50k(bytes: [u8], pos: u64) -> u64 {
+priv fn next_r50k(bytes: [u8], pos: u64) -> u64 {
     let n: u64 = bytes.len
     let b0: u8 = bytes[pos]
 

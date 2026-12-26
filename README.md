@@ -5,9 +5,9 @@ Fast, zero-`unsafe` Byte-Level [BPE](https://en.wikipedia.org/wiki/Byte_pair_enc
 Compatible with OpenAI `tiktoken` (`cl100k_base`, `o200k_base`, `r50k_base`, `p50k_base`, `p50k_edit`) and Hugging Face Byte-Level BPE `tokenizer.json` (`gpt2`, `qwen2.5`).
 
 ```python
-import pulse_tok as tiktoken
+import pulse_tok
 
-enc = tiktoken.encoding_for_model("gpt-4o")
+enc = pulse_tok.encoding_for_model("gpt-4o")
 assert enc.decode(enc.encode("hello world")) == "hello world"
 ```
 
@@ -105,9 +105,13 @@ curl -fsSL https://raw.githubusercontent.com/shinokamix/pulse/main/install.sh | 
 
 ### Blood package
 
+Run this in the consuming project to see the permissions Pulse requires.
+
 ```bash
-blood pkg add github:shinokamix/pulse@v0.2.0
+blood pkg add github:shinokamix/pulse --branch=main
 ```
+
+Blood lists the exported C functions. Review the list, then repeat the command with the `--allow-ffi` and `--allow-callback` flags it prints.
 
 ### Build from source
 
@@ -132,11 +136,33 @@ Add a row to `CASES` in `tests/test_contract.py` for a new encoding example. The
 
 ### Vocabulary and decode errors
 
-Both loaders call `Tokenizer.build` in `src/vocab.blood`. It requires all 256 single bytes, unique mergeable byte sequences and unique IDs. GPT-2 can list the same special token in both `model.vocab` and `added_tokens` when the text and ID agree.
+Both loaders require all 256 single bytes, unique mergeable byte sequences and unique IDs. GPT-2 can list the same special token in both `model.vocab` and `added_tokens` when the text and ID agree.
 
-These changes apply to builds after v0.2.0. Blood callers must handle `LoadError` from `Tokenizer.build` and `UnknownToken` from `decode_bytes` and `decode`. Python raises `KeyError` for an unknown ID. The CLI exits with status 2 and writes no partial text. In C and WebAssembly, `pulse_decode` returns `-4`, leaves the destination untouched and puts the first unknown ID in `out_len[0]`. Check the status before reading the length.
+Blood reports `LoadError` for an invalid vocabulary and `UnknownToken` for an unknown ID. Python raises `KeyError` for an unknown ID. The CLI exits with status 2 and writes no partial text.
 
 ## Usage
+
+### Blood
+
+`load_vocab_file(path, name)` reads Hugging Face vocabularies from `.json` files and tiktoken ranks from other files. Use `tok.encode(text)` for a single request. By default, `encode`, `count` and `encode_batch` treat special tokens as ordinary text. Pass `.WithSpecial` to recognize them.
+
+For repeated requests, create one encoder per worker. Each encoder borrows the vocabulary and owns its work buffers. `encode_into` appends IDs to the output, so clear the buffer between requests.
+
+```blood
+let encoder = tok.encoder()
+let ids = Vec.with_capacity<u32>(4096u64)
+encoder.encode_into("hello", mut ids)
+ids.clear()
+encoder.encode_into("<|endoftext|>", mut ids, .WithSpecial)
+```
+
+`tok.encoder(false)` disables caching. `encoder.clear_cache()` discards cached results.
+
+### C and WebAssembly
+
+`pulse_load` takes the vocabulary bytes, the UTF-8 encoding name and a format code. Use `0` for tiktoken and `1` for Hugging Face JSON. A zero handle indicates a load error. For `pulse_encode`, mode `0` treats special tokens as ordinary text and mode `1` recognizes them.
+
+Check the status before reading the length. For an unknown ID, `pulse_decode` returns `-4`, leaves the destination untouched and puts the first unknown ID in `out_len[0]`.
 
 ### Python
 

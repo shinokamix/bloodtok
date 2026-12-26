@@ -2,15 +2,15 @@
 /// Covers all 1,114,112 Unicode scalar values in ~22.5 KiB with O(1) branchless lookup.
 namespace pulse
 
-pub const CAT_OTHER: u8 = 0
-pub const CAT_SPACE: u8 = 1
-pub const CAT_NUM: u8 = 2
-pub const CAT_LOWER: u8 = 3
-pub const CAT_UPPER: u8 = 4
-pub const CAT_LETTER_OTHER: u8 = 5
-pub const CAT_MARK: u8 = 6
+priv const CAT_OTHER: u8 = 0
+priv const CAT_SPACE: u8 = 1
+priv const CAT_NUM: u8 = 2
+priv const CAT_LOWER: u8 = 3
+priv const CAT_UPPER: u8 = 4
+priv const CAT_LETTER_OTHER: u8 = 5
+priv const CAT_MARK: u8 = 6
 
-pub const ASCII_CAT: [u8; 128] = [
+priv const ASCII_CAT: [u8; 128] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0,
     0, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 0, 0, 0, 0, 0,
@@ -728,12 +728,12 @@ priv const UCD_STAGE2: [u8; 18176] = [
 ]
 
 @inline
-pub fn cat_ascii(b: u8) -> u8 {
+priv fn cat_ascii(b: u8) -> u8 {
     ASCII_CAT[b.to_u64() & 127u64]
 }
 
 @inline
-pub fn cat_cp(cp: u32) -> u8 {
+priv fn cat_cp(cp: u32) -> u8 {
     if cp < 128u32 {
         return ASCII_CAT[cp.to_u64()]
     }
@@ -751,27 +751,27 @@ pub fn cat_cp(cp: u32) -> u8 {
 }
 
 @inline
-pub fn is_letter_cat(c: u8) -> bool {
+priv fn is_letter_cat(c: u8) -> bool {
     c >= CAT_LOWER && c <= CAT_LETTER_OTHER
 }
 
 @inline
-pub fn is_o200k_upper_cat(c: u8) -> bool {
+priv fn is_o200k_upper_cat(c: u8) -> bool {
     c >= CAT_UPPER
 }
 
 @inline
-pub fn is_o200k_lower_cat(c: u8) -> bool {
+priv fn is_o200k_lower_cat(c: u8) -> bool {
     c == CAT_LOWER || c == CAT_LETTER_OTHER || c == CAT_MARK
 }
 
 @inline
-pub fn is_space_cat(c: u8) -> bool {
+priv fn is_space_cat(c: u8) -> bool {
     c == CAT_SPACE
 }
 
 @inline
-pub fn is_num_cat(c: u8) -> bool {
+priv fn is_num_cat(c: u8) -> bool {
     c == CAT_NUM
 }
 
@@ -779,7 +779,7 @@ pub fn is_num_cat(c: u8) -> bool {
 /// Strictly validates continuation bytes, overlong forms, and surrogate/range bounds;
 /// steps 1 byte returning `U+FFFD` on any malformed byte so following valid ASCII is never swallowed.
 @inline
-pub fn decode_utf8(bytes: [u8], pos: u64) -> (u32, u64) {
+priv fn decode_utf8(bytes: [u8], pos: u64) -> (u32, u64) {
     let b0: u8 = bytes[pos]
     if b0 < 0x80u8 {
         return (b0.to_u32(), 1u64)

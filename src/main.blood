@@ -90,9 +90,9 @@ priv fn cmd_bench(enc_name: str, vocab_path: str, corpus_path: str, iters: u64, 
     let bytes: [u8] = text
     let n_bytes: u64 = bytes.len
 
-    let scratch: Scratch = Scratch.with_cache(use_cache)
+    let encoder = tok.encoder(use_cache)
     let out: Vec<u32> = Vec.with_capacity<u32>((n_bytes >> 2u64) + 64u64)
-    tok.encode_ordinary_into(bytes, mut scratch, mut out)
+    encoder.encode_into(bytes, mut out)
     let n_tokens: u64 = out.len()
     let checksum: u64 = fnv1a_tokens(out.view_of())
 
@@ -101,10 +101,10 @@ priv fn cmd_bench(enc_name: str, vocab_path: str, corpus_path: str, iters: u64, 
     for _ in 0u64..iters {
         out.clear()
         if cold_cache {
-            scratch.clear_cache()
+            encoder.clear_cache()
         }
         let s0: u64 = std.perf.now_ns()
-        tok.encode_ordinary_into(bytes, mut scratch, mut out)
+        encoder.encode_into(bytes, mut out)
         let dt: u64 = std.perf.now_ns() - s0
         times.push(dt)
     }
@@ -148,7 +148,7 @@ priv fn cmd_bench_batch(enc_name: str, vocab_path: str, jsonl_path: str, iters: 
         total_bytes += s.len()
         docs.push(move s)
     }
-    let w: Vec<Vec<u32>> = tok.encode_ordinary_batch(docs.view_of())
+    let w: Vec<Vec<u32>> = tok.encode_batch(docs.view_of())
     let total_toks: u64 = 0u64
     let batch_hash: u64 = 0xCBF2_9CE4_8422_2325u64
     for i in 0u64..w.len() {
@@ -160,7 +160,7 @@ priv fn cmd_bench_batch(enc_name: str, vocab_path: str, jsonl_path: str, iters: 
     let times: Vec<u64> = Vec.with_capacity<u64>(iters)
     for _ in 0u64..iters {
         let s0: u64 = std.perf.now_ns()
-        let res: Vec<Vec<u32>> = tok.encode_ordinary_batch(docs.view_of())
+        let res: Vec<Vec<u32>> = tok.encode_batch(docs.view_of())
         let dt: u64 = std.perf.now_ns() - s0
         let _ = res.len()
         times.push(dt)
@@ -177,7 +177,7 @@ priv fn cmd_bench_batch(enc_name: str, vocab_path: str, jsonl_path: str, iters: 
     0u8
 }
 
-priv fn cmd_encode(enc_name: str, vocab_path: str, use_special: bool, text_opt: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn cmd_encode(enc_name: str, vocab_path: str, mode: EncodeMode, text_opt: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let .Some(tok) = load_or_err(vocab_path, enc_name) else { return 1u8 }
     let text: str = match text_opt {
         .Some(path) => std.sys.Fs.read_text(path) catch {
@@ -193,11 +193,7 @@ priv fn cmd_encode(enc_name: str, vocab_path: str, use_special: bool, text_opt: 
             }
         }
     }
-    let ids: Vec<u32> = if use_special {
-        tok.encode_with_special(text)
-    } else {
-        tok.encode_ordinary(text)
-    }
+    let ids = tok.encode(text, mode)
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ids.len() * 7u64 + 2u64)
     buf.push_byte('[')
     for i in 0u64..ids.len() {
@@ -299,11 +295,11 @@ pub fn main() -> u8 {
             return cmd_bench_batch(enc_name, vocab_path, args[3u64], iters)
         }
         if cmd == "encode" {
-            let use_special: bool = false
+            let mode: EncodeMode = .Ordinary
             let file_opt: Option<str> = .None
             for i in 3u64..args.len() {
                 if args[i] == "--special" {
-                    use_special = true
+                    mode = .WithSpecial
                 } else if args[i].starts_with("--") {
                     eprintln_safe("error: unknown flag: ${args[i]}")
                     return 2u8
@@ -311,7 +307,7 @@ pub fn main() -> u8 {
                     file_opt = .Some(args[i].clone())
                 }
             }
-            return cmd_encode(enc_name, vocab_path, use_special, file_opt)
+            return cmd_encode(enc_name, vocab_path, mode, file_opt)
         }
         if cmd == "decode" {
             if args.len() < 4u64 {
@@ -335,8 +331,8 @@ pub fn main() -> u8 {
                     std.Malformed { .. } => { eprintln_safe("error: stdin utf8"); return 1u8 }
                 }
             }
-            let ids: Vec<u32> = tok.encode_ordinary(text)
-            write_line("${ids.len()}") catch {
+            let count = tok.count(text)
+            write_line("$count") catch {
                 std.sys.IoError { .. } => return 1u8
             }
             return 0u8

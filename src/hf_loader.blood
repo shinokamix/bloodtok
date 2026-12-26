@@ -469,20 +469,5 @@ pub fn load_hf_json_bytes(data: [u8], kind: PreTokKind) -> Tokenizer fails { Loa
         entry_rank.push(tok_id)
     }
 
-    Tokenizer.build(kind, move pool, move entry_off, move entry_len, move entry_rank, move specials)?
-}
-
-/// Effectful loader reading a HF `tokenizer.json` file from `std.sys.Fs`.
-pub fn load_hf_json_file(path: str, encoding_name: str) -> Tokenizer needs { std.sys.Fs } fails { std.sys.IoError, LoadError } {
-    let kind: PreTokKind = pretok_kind_for(encoding_name)?
-    let raw: Vec<u8> = std.sys.Fs.read(path)?
-    load_hf_json_bytes(raw.view_of(), kind)?
-}
-
-/// Unified file loader: routes `.json` to HF ByteLevel BPE loader and `.tiktoken` to OpenAI loader.
-pub fn load_vocab_file(path: str, encoding_name: str) -> Tokenizer needs { std.sys.Fs } fails { std.sys.IoError, LoadError } {
-    if path.ends_with(".json") {
-        return load_hf_json_file(path, encoding_name)?
-    }
-    load_tiktoken_file(path, encoding_name)?
+    build_tokenizer(kind, move pool, move entry_off, move entry_len, move entry_rank, move specials)?
 }
