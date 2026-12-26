@@ -15,26 +15,9 @@ permissions:
 jobs:
   core:
     runs-on: ubuntu-24.04
-    env:
-      BLOOD_VERSION: "0.0.19"
     steps:
       - uses: actions/checkout@v4
-      - name: Select LLVM
-        run: |
-          if [[ ! -x /usr/lib/llvm-22/bin/wasm-ld || ! -x /usr/lib/llvm-22/bin/clang ]]; then
-            curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor --yes -o /usr/share/keyrings/apt-llvm.gpg
-            echo "deb [signed-by=/usr/share/keyrings/apt-llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/apt-llvm-22.list
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends clang-22 lld-22
-          fi
-          echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
-          echo "BLOOD_CC=/usr/lib/llvm-22/bin/clang" >> "$GITHUB_ENV"
-          echo "BLOOD_WASM_LD=/usr/lib/llvm-22/bin/wasm-ld" >> "$GITHUB_ENV"
-      - name: Install Blood
-        run: |
-          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o /tmp/install-blood.sh
-          sh /tmp/install-blood.sh --version "$BLOOD_VERSION"
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/setup-blood
       - uses: actions/cache@v4
         with:
           path: data
@@ -47,19 +30,10 @@ jobs:
           blood lint
           blood test
           blood test --release
-      - name: Check CLI and Python bindings
+      - name: Check Python bindings
         run: |
-          blood build pulse.main --opt 3 -o pulse
-          blood build pulse --emit cdylib --opt 3 -o libpulse.so
-          [[ "$(printf 'aabaa' | ./pulse encode r50k_base tests/mini.tiktoken)" == "[256,98,256]" ]]
-          [[ "$(./pulse decode r50k_base tests/mini.tiktoken '256,98,256')" == "aabaa" ]]
-          [[ "$(printf 'aabaa' | ./pulse count r50k_base tests/mini.tiktoken)" == "3" ]]
-          ! ./pulse decode r50k_base tests/mini.tiktoken '[97,261,98]' 2>/dev/null
+          blood build pulse_ffi --emit cdylib --opt 3 -o libpulse.so
           PYTHONPATH=python python3 python/test.py
-      - name: Check WebAssembly
-        run: |
-          blood build pulse --target wasm32-unknown-unknown --emit cdylib --opt z -o pulse.wasm
-          node tests/wasm.mjs
 
   references:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')

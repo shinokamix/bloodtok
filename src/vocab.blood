@@ -39,6 +39,19 @@ pub struct AddedToken {
     pub id: u32
 }
 
+priv enum BpeModel {
+    Rank {
+        /// L2-resident 256x256 lookup for all 2-byte tokens (`(b0 << 8) | b1 -> rank`, 256 KiB).
+        byte_pair_ranks: Vec<u32>
+    }
+    Pair {
+        direct_short: bool
+        nfc: bool
+        pair_priority: Map<u64, u32>
+        merge_ids: Vec<u32>
+    }
+}
+
 pub struct Tokenizer {
     priv kind: PreTokKind
     /// Concatenated raw bytes of all mergeable tokens.
@@ -48,8 +61,6 @@ pub struct Tokenizer {
     priv entry_rank: Vec<u32>
     /// Direct lookup for 1-byte tokens (`0..256 -> rank`).
     priv byte_ranks: [u32; 256]
-    /// L2-resident 256x256 lookup for all 2-byte tokens (`(b0 << 8) | b1 -> rank`, 256 KiB).
-    priv byte_pair_ranks: Vec<u32>
     /// Direct-probe Fibonacci open-addressed table for ALL 1..=7 byte tokens (1 memory load per hit!).
     priv flat7: Vec<Fast7Slot>
     priv flat7_mask: u64
@@ -66,16 +77,16 @@ pub struct Tokenizer {
     priv added: Vec<AddedToken>
     priv added_starts: [u64; 4]
     priv has_ordinary_added: bool
-    priv hf: bool
-    priv direct_short: bool
-    priv nfc: bool
-    priv pair_priority: Map<u64, u32>
-    priv merge_ids: Vec<u32>
+    priv model: BpeModel
 }
 
 /// One past the largest token ID, including any gaps.
 pub fn Tokenizer.n_vocab(tok: Tokenizer) -> u64 {
     tok.id_to_entry.len()
+}
+
+pub fn Tokenizer.added_tokens(tok: Tokenizer) -> [AddedToken] {
+    tok.added.view_of()
 }
 
 /// Packs 1..=7 bytes + length tag into a single non-zero `u64` using single-instruction `load_u64_le`.
@@ -213,8 +224,10 @@ priv fn lookup_rank(tok: Tokenizer, data: [u8], start: u64, len: u64) -> u32 {
         return tok.byte_ranks[data[start].to_u64()]
     }
     if len == 2u64 {
-        let pair_idx: u64 = (data[start].to_u64() << 8u64) | data[start + 1u64].to_u64()
-        return tok.byte_pair_ranks[pair_idx]
+        if tok.model is .Rank { byte_pair_ranks } {
+            let pair_idx: u64 = (data[start].to_u64() << 8u64) | data[start + 1u64].to_u64()
+            return byte_pair_ranks[pair_idx]
+        }
     }
     if len <= 7u64 {
         return lookup_flat7(tok, pack_le7(data, start, len))
@@ -235,6 +248,8 @@ priv fn build_tokenizer(
     move entry_len: Vec<u16>,
     move entry_rank: Vec<u32>,
     move added: Vec<AddedToken>,
+    hf: bool = false,
+    nfc: bool = false,
 ) -> Tokenizer fails { LoadError } {
     let n_entries: u64 = entry_rank.len()
     if entry_off.len() != n_entries || entry_len.len() != n_entries || pool.len() > std.u32.MAX.to_u64() {
@@ -302,9 +317,11 @@ priv fn build_tokenizer(
     }
 
     let byte_ranks: [u32; 256] = [NO_RANK; 256]
-    let byte_pair_ranks: Vec<u32> = Vec.with_capacity<u32>(65536u64)
-    for _ in 0u64..65536u64 {
-        byte_pair_ranks.push(NO_RANK)
+    let byte_pair_ranks: Vec<u32> = if hf { [] } else { Vec.with_capacity<u32>(65536u64) }
+    if !hf {
+        for _ in 0u64..65536u64 {
+            byte_pair_ranks.push(NO_RANK)
+        }
     }
 
     // Reject duplicate byte sequences while probing the encoding tables.
@@ -319,7 +336,7 @@ priv fn build_tokenizer(
         }
         if len == 1u64 {
             byte_ranks[pool_view[off].to_u64()] = rank
-        } else if len == 2u64 {
+        } else if len == 2u64 && !hf {
             let pidx: u64 = (pool_view[off].to_u64() << 8u64) | pool_view[off + 1u64].to_u64()
             byte_pair_ranks[pidx] = rank
         }
@@ -396,6 +413,17 @@ priv fn build_tokenizer(
         id_to_entry[id.to_u64()] = i.to_u32()
     }
 
+    let model: BpeModel = if hf {
+        .Pair {
+            direct_short: false
+            nfc
+            pair_priority: Map.new<u64, u32>()
+            merge_ids: []
+        }
+    } else {
+        .Rank { byte_pair_ranks: move byte_pair_ranks }
+    }
+
     Tokenizer {
         kind
         pool: move pool
@@ -403,7 +431,6 @@ priv fn build_tokenizer(
         entry_len: move entry_len
         entry_rank: move entry_rank
         byte_ranks
-        byte_pair_ranks: move byte_pair_ranks
         flat7: move flat7
         flat7_mask: f7mask
         flat7_shift: f7shift
@@ -416,11 +443,7 @@ priv fn build_tokenizer(
         added: move added
         added_starts
         has_ordinary_added
-        hf: false
-        direct_short: true
-        nfc: false
-        pair_priority: Map.new<u64, u32>()
-        merge_ids: []
+        model: move model
     }
 }
 
@@ -429,9 +452,8 @@ pub struct UnknownToken {
     pub id: u32
 }
 
-/// Return raw bytes or fail at the first ID absent from this vocabulary.
-pub fn Tokenizer.decode_bytes(tok: Tokenizer, tokens: [u32]) -> std.bytes.Bytes fails { UnknownToken } {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(tokens.len * 4u64)
+/// Append decoded raw bytes into `out` or fail at the first ID absent from this vocabulary.
+pub fn Tokenizer.decode_bytes_into(tok: Tokenizer, tokens: [u32], mut out: std.bytes.Bytes) fails { UnknownToken } {
     let id_map: [u32] = tok.id_to_entry.view_of()
     let pool: [u8] = tok.pool.view_of()
     let offs: [u32] = tok.entry_off.view_of()
@@ -450,6 +472,12 @@ pub fn Tokenizer.decode_bytes(tok: Tokenizer, tokens: [u32]) -> std.bytes.Bytes 
             out.push_str(tok.added[entry - offs.len].text)
         }
     }
+}
+
+/// Return raw bytes or fail at the first ID absent from this vocabulary.
+pub fn Tokenizer.decode_bytes(tok: Tokenizer, tokens: [u32]) -> std.bytes.Bytes fails { UnknownToken } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(tokens.len * 4u64)
+    tok.decode_bytes_into(tokens, mut out)?
     move out
 }
 

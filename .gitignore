@@ -1,19 +1,13 @@
 # Blood compiler store & incremental cache (local-only, like Rust's target/)
 .blood/
 
-# Compiled binaries & Day-0 build outputs
-pulse-bin
-pulse
+# Compiled shared libraries & build outputs
 libpulse.so
 libpulse.dylib
-libpulse.a
-pulse.dll
-pulse.h
-pulse.wasm
-pulse.wasm.gz
 python/pulse_tok/libpulse.so
 python/pulse_tok/libpulse.dylib
 dist/
+wheels/
 build/
 *.egg-info/
 *.profraw

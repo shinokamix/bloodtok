@@ -14,11 +14,11 @@ priv fn encode_spans(
     if n_spans == 0u64 {
         return
     }
-    if !tok.direct_short {
+    if tok.model is .Pair { direct_short: false, pair_priority, merge_ids, .. } {
         let start = start_pos
         for i in 0u64..n_spans {
             let end = scratch.spans[i]
-            encode_hf_piece(tok, data[start..end], mut scratch, mut out)
+            encode_hf_piece(tok, pair_priority, merge_ids.view_of(), data[start..end], mut scratch, mut out)
             start = end
         }
         scratch.spans.clear()

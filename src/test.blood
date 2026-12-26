@@ -127,7 +127,11 @@ priv fn check_golden(name: str) needs { std.sys.Fs, std.tasks.Tasks, std.r#test.
     let golden = std.json.decode_bytes<Golden>(data.view_of())?
     let path = "data/vocabs/${golden.path}"
     std.r#test.assert_msg(std.sys.Fs.exists(path)?, "Missing $path. Run scripts/prepare.sh")
-    let tok = load_vocab_file(path, name)?
+    let tok = if golden.path.ends_with(".json") {
+        load_hf_json_file(path)?
+    } else {
+        load_tiktoken_file(path, name)?
+    }
     assert tok.n_vocab() == golden.size
     check_examples(tok, golden.examples.view_of(), .WithSpecial)?
     check_examples(tok, golden.examples.view_of(), .Ordinary)?
@@ -218,16 +222,19 @@ test "contract byte vocabulary and decode gaps in both formats" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let raw = std.sys.Fs.read("tests/mini_cases.json")?
         let cases = std.json.decode_bytes<Vec<Example>>(raw.view_of())?
-        let tt = load_vocab_file("tests/mini.tiktoken", "r50k_base")?
-        let hf = load_vocab_file("tests/mini.json", "gpt2")?
+        let tt = load_tiktoken_file("tests/mini.tiktoken", "r50k_base")?
+        let hf = load_hf_json_file("tests/mini.json")?
         check_mini(tt, cases.view_of())?
         check_mini(hf, cases.view_of())?
     }
 }
 
 priv fn reject_vocab(data: str, hf: bool) needs { std.r#test.Asserts } {
-    let name = if hf { "gpt2" } else { "r50k_base" }
-    let result: Result<Tokenizer, LoadError> = try load_named_vocab(data, name, hf)
+    let result: Result<Tokenizer, LoadError> = if hf {
+        try load_hf_json_bytes(data)
+    } else {
+        try load_tiktoken(data, "r50k_base")
+    }
     assert result.is_err()
 }
 
@@ -291,7 +298,7 @@ test "contract HF pair order, unreachable vocabulary entries, overlapping tokens
         let models = std.json.decode_bytes<Vec<PairModel>>(data.view_of())?
         assert models.len() == 3u64
         for model in models {
-            let tok = load_hf_json_bytes(model.source, .R50k)?
+            let tok = load_hf_json_bytes(model.source)?
             check_examples(tok, model.examples.view_of(), .Ordinary)?
             check_examples(tok, model.examples.view_of(), .WithSpecial)?
         }
@@ -318,7 +325,7 @@ priv fn check_repetitions(tok: Tokenizer, name: str) needs { std.r#test.Asserts 
 
 test "OpenAI cl100k_base truncated UTF-8 and arbitrary byte round trips" (seed: u64) {
     provide { std.sys.Host } {
-        let tok = load_vocab_file("data/vocabs/cl100k_base.tiktoken", "cl100k_base")?
+        let tok = load_tiktoken_file("data/vocabs/cl100k_base.tiktoken", "cl100k_base")?
         let truncated: [u8; 5] = [32, 236, 139, 164, 237]
         check_ids("truncated UTF-8", tok.encode(truncated).view_of(), [62085u32])
         let prefixed: [u8; 11] = [104, 101, 108, 108, 111, 32, 32, 236, 139, 164, 237]
@@ -345,7 +352,7 @@ priv fn hot_encode_zero_alloc(mut encoder: Encoder, bytes: [u8], mut out: Vec<u3
 
 test "contract warmed encoder performs no heap allocations or buffer copies" {
     provide { std.sys.Host } {
-        let tok = load_vocab_file("tests/mini.tiktoken", "r50k_base")?
+        let tok = load_tiktoken_file("tests/mini.tiktoken", "r50k_base")?
         let encoder = tok.encoder()
         let out = Vec.with_capacity<u32>(256u64)
         let sample = "hello world! don't panic 123456 hello world"

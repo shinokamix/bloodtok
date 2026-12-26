@@ -9,9 +9,6 @@ on:
 permissions:
   contents: write
 
-env:
-  BLOOD_VERSION: "0.0.19"
-
 jobs:
   check:
     uses: ./.github/workflows/check.yml
@@ -26,39 +23,30 @@ jobs:
         include:
           - os: ubuntu-24.04
             target: linux-x86_64
+            arch: x86_64
             lib_ext: so
             wheel_plat: auto
-            build_wasm: true
+          - os: ubuntu-24.04-arm
+            target: linux-aarch64
+            arch: aarch64
+            lib_ext: so
+            wheel_plat: auto
           - os: macos-15
             target: macos-arm64
+            arch: arm64
             lib_ext: dylib
-            wheel_plat: macosx_15_0_arm64
-            build_wasm: false
+            wheel_plat: macosx_13_0_arm64
+            macos_target: "13.0"
 
     runs-on: ${{ matrix.os }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_target }}
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Clang 22 and lld (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          if [[ ! -x /usr/lib/llvm-22/bin/wasm-ld || ! -x /usr/lib/llvm-22/bin/clang ]]; then
-            curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | \
-              sudo gpg --dearmor --yes -o /usr/share/keyrings/apt-llvm.gpg
-            echo "deb [signed-by=/usr/share/keyrings/apt-llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | \
-              sudo tee /etc/apt/sources.list.d/apt-llvm-22.list >/dev/null
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends clang-22 lld-22
-          fi
-          echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
-          echo "BLOOD_CC=/usr/lib/llvm-22/bin/clang" >> "$GITHUB_ENV"
-          echo "BLOOD_WASM_LD=/usr/lib/llvm-22/bin/wasm-ld" >> "$GITHUB_ENV"
-
-      - name: Install Blood
-        run: |
-          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o /tmp/install-blood.sh
-          sh /tmp/install-blood.sh --version "$BLOOD_VERSION"
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: ./.github/actions/setup-blood
 
       - uses: actions/cache@v4
         with:
@@ -73,53 +61,48 @@ jobs:
           blood lint
           blood test --release
 
-      - name: Build CLI, shared library, and Python wheel
+      - name: Build Python wheel
         run: |
-          VER="${GITHUB_REF_NAME#v}"
-          if [ "$GITHUB_REF_TYPE" != "tag" ]; then VER="0.2.0"; fi
-          blood build pulse.main --opt 3 --lto full -o pulse
-          blood build pulse --emit cdylib --opt 3 --lto full --emit-header pulse.h -o "libpulse.${{ matrix.lib_ext }}"
+          VER_ARG=""
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            TAG_VER="${GITHUB_REF_NAME#v}"
+            PY_VER="$(python3 -c "import tomllib; print(tomllib.loads(open('python/pyproject.toml').read())['project']['version'])")"
+            if [ "$TAG_VER" != "$PY_VER" ]; then
+              echo "error: tag $GITHUB_REF_NAME does not match python/pyproject.toml version $PY_VER" >&2
+              exit 1
+            fi
+            VER_ARG="--version $TAG_VER"
+          fi
+          blood build pulse_ffi --emit cdylib --opt 3 --lto full -o "libpulse.${{ matrix.lib_ext }}"
+
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            vtool -show-build libpulse.dylib
+            vtool -show-build libpulse.dylib | grep -q "minos 13\.0"
+          else
+            readelf -d libpulse.so | grep NEEDED
+          fi
 
           PLAT="${{ matrix.wheel_plat }}"
           if [ "$PLAT" = "auto" ]; then
             MAX_GLIBC="$(objdump -T libpulse.so | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sed 's/GLIBC_//' | sort -V | tail -n1)"
             MAJ="$(echo "$MAX_GLIBC" | cut -d. -f1)"
             MIN="$(echo "$MAX_GLIBC" | cut -d. -f2)"
-            PLAT="manylinux_${MAJ}_${MIN}_x86_64"
+            PLAT="manylinux_${MAJ}_${MIN}_${{ matrix.arch }}"
             echo "Detected max GLIBC symbol: ${MAX_GLIBC} -> wheel tag: ${PLAT}"
           fi
 
-          mkdir -p dist wheels
-          tar -czf "dist/pulse-${{ matrix.target }}.tar.gz" pulse "libpulse.${{ matrix.lib_ext }}" pulse.h
+          mkdir -p wheels
           python3 python/build_wheel.py \
             --lib "libpulse.${{ matrix.lib_ext }}" \
-            --version "$VER" \
+            $VER_ARG \
             --plat "$PLAT" \
             --out wheels
-          cp wheels/*.whl dist/
 
-      - name: Check the installed wheel and CLI
+      - name: Check the installed wheel
         run: |
-          [[ "$(printf 'aabaa' | ./pulse encode r50k_base tests/mini.tiktoken)" == "[256,98,256]" ]]
-          [[ "$(./pulse decode r50k_base tests/mini.tiktoken '256,98,256')" == "aabaa" ]]
-          ! ./pulse decode r50k_base tests/mini.tiktoken '[97,261,98]' 2>/dev/null
           python3 -m venv /tmp/smoke-venv
           /tmp/smoke-venv/bin/pip install wheels/pulse_tok-*.whl
           /tmp/smoke-venv/bin/python -I python/test.py
-
-      - name: Build and verify WebAssembly
-        if: matrix.build_wasm
-        run: |
-          blood build pulse --target wasm32-unknown-unknown --emit cdylib --opt z -o pulse.wasm
-          node tests/wasm.mjs
-          gzip -kf pulse.wasm
-          cp pulse.wasm pulse.wasm.gz dist/
-
-      - name: Upload release artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: dist-${{ matrix.target }}
-          path: dist/*
 
       - name: Upload Python wheels
         uses: actions/upload-artifact@v4
@@ -127,40 +110,30 @@ jobs:
           name: wheels-${{ matrix.target }}
           path: wheels/*.whl
 
-      - name: Generate Linux and WebAssembly checksums
-        if: startsWith(github.ref, 'refs/tags/v') && runner.os == 'Linux'
-        run: (cd dist && sha256sum * > SHA256SUMS.txt)
-
-      - name: Publish Linux and WebAssembly
-        uses: softprops/action-gh-release@v2
-        if: startsWith(github.ref, 'refs/tags/v') && runner.os == 'Linux'
-        with:
-          body: "Faster BPE encoding with SIMD pre-tokenization, batched vocabulary lookups, and a smaller word cache."
-          files: dist/*
-
-  attach-macos:
+  publish:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
-          path: artifacts
-          pattern: dist-*
+          path: release-wheels
+          pattern: wheels-*
           merge-multiple: true
 
-      - name: Add macOS binaries and update checksums
-        working-directory: artifacts
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          sha256sum * > SHA256SUMS.txt
-          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber \
-            pulse-macos-arm64.tar.gz *-macosx_*.whl SHA256SUMS.txt
+      - name: Generate checksums
+        working-directory: release-wheels
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-wheels/*
 
   pypi:
     if: startsWith(github.ref, 'refs/tags/v') && vars.PUBLISH_PYPI == 'true'
-    needs: attach-macos
+    needs: publish
     runs-on: ubuntu-latest
     permissions:
       id-token: write

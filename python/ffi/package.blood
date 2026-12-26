@@ -1,0 +1,11 @@
+Package {
+    name: "pulse_ffi"
+    src: "src"
+    ffi: Ffi { symbols: ["pulse_*"] }
+    deps: [
+        Dep {
+            name: "pulse"
+            source: .Path { path: "../.." }
+        }
+    ]
+}

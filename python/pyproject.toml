@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pulse-tok"
+version = "0.2.0"
+description = "Fast, zero-unsafe Byte-Level BPE tokenizer written in Blood"
+license = "MIT"
+requires-python = ">=3.9"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["pulse_tok*"]
+
+[tool.setuptools.package-data]
+pulse_tok = ["py.typed", "libpulse.so", "libpulse.dylib"]

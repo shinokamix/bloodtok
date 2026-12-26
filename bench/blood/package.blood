@@ -1,0 +1,12 @@
+Package {
+    name: "pulse_bench"
+    src: "src"
+    entry: "pulse_bench.main"
+    deps: [
+        Dep {
+            name: "pulse"
+            source: .Path { path: "../.." }
+            caps: [.Fs, .Scheduler]
+        }
+    ]
+}

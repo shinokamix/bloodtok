@@ -12,66 +12,64 @@ from __future__ import annotations
 import array
 import ctypes
 import hashlib
-import json
 import os
 import re
 import tempfile
 import threading
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from typing import Collection, Dict, Iterable, List, Literal, Optional, Sequence, Set, Tuple, Union
+from typing import Collection, Dict, FrozenSet, Iterable, List, Literal, Optional, Sequence, Set, Tuple, Union
+
+__all__ = [
+    "Encoding",
+    "encoding_for_model",
+    "from_hf_json",
+    "from_tiktoken_file",
+    "get_encoding",
+]
 
 _STATUS_OK = 0
 _STATUS_INVALID_HANDLE = -1
 _STATUS_BUFFER_TOO_SMALL = -2
 _STATUS_INVALID_ARG = -3
 _STATUS_UNKNOWN_TOKEN = -4
+_STATUS_BUSY = -5
+_STATUS_BAD_FORMAT = -6
+_STATUS_INVALID_BASE64 = -7
+_STATUS_INVALID_RANK = -8
+_STATUS_UNKNOWN_ENCODING = -9
+_STATUS_ALLOC_FAILED = -10
 
-# Official OpenAI .tiktoken URLs and pinned SHA-256 digests (same as tiktoken_ext.openai_public).
-_OFFICIAL_VOCABS: Dict[str, Tuple[str, str, Dict[str, int], int]] = {
+_LOAD_ERROR_MESSAGES: Dict[int, str] = {
+    _STATUS_BAD_FORMAT: "malformed vocabulary or unsupported tokenizer configuration",
+    _STATUS_INVALID_BASE64: "invalid base64 entry in tiktoken vocabulary",
+    _STATUS_INVALID_RANK: "invalid or duplicate token rank",
+    _STATUS_UNKNOWN_ENCODING: "unknown encoding name",
+    _STATUS_ALLOC_FAILED: "handle table full or out of memory",
+}
+
+# Official OpenAI .tiktoken URLs and pinned SHA-256 digests.
+# Special token metadata is read directly from the loaded Blood vocabulary.
+_OFFICIAL_VOCABS: Dict[str, Tuple[str, str]] = {
     "cl100k_base": (
         "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken",
         "223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7",
-        {
-            "<|endoftext|>": 100257,
-            "<|fim_prefix|>": 100258,
-            "<|fim_middle|>": 100259,
-            "<|fim_suffix|>": 100260,
-            "<|endofprompt|>": 100276,
-        },
-        100257,
     ),
     "o200k_base": (
         "https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken",
         "446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d",
-        {
-            "<|endoftext|>": 199999,
-            "<|endofprompt|>": 200018,
-        },
-        199999,
     ),
     "r50k_base": (
         "https://openaipublic.blob.core.windows.net/encodings/r50k_base.tiktoken",
         "306cd27f03c1a714eca7108e03d66b7dc042abe8c258b44c199a7ed9838dd930",
-        {"<|endoftext|>": 50256},
-        50256,
     ),
     "p50k_base": (
         "https://openaipublic.blob.core.windows.net/encodings/p50k_base.tiktoken",
         "94b5ca7dff4d00767bc256fdd1b27e5b17361d7b8a5f968547f9f23eb70d2069",
-        {"<|endoftext|>": 50256},
-        50256,
     ),
     "p50k_edit": (
         "https://openaipublic.blob.core.windows.net/encodings/p50k_base.tiktoken",
         "94b5ca7dff4d00767bc256fdd1b27e5b17361d7b8a5f968547f9f23eb70d2069",
-        {
-            "<|endoftext|>": 50256,
-            "<|fim_prefix|>": 50281,
-            "<|fim_middle|>": 50282,
-            "<|fim_suffix|>": 50283,
-        },
-        50256,
     ),
 }
 
@@ -110,80 +108,38 @@ def _find_library() -> str:
     raise FileNotFoundError(
         "Could not locate bundled libpulse.so / libpulse.dylib. "
         "Install a platform wheel from GitHub Releases or build with: "
-        "blood build pulse --emit cdylib --opt 3 --lto full -o libpulse.so"
+        "blood build pulse_ffi --emit cdylib --opt 3 --lto full -o libpulse.so"
     )
 
 
 def _load_cdll() -> ctypes.CDLL:
     lib = ctypes.CDLL(_find_library())
-    c_u8_p = ctypes.POINTER(ctypes.c_uint8)
-    c_u32_p = ctypes.POINTER(ctypes.c_uint32)
-    c_u64_p = ctypes.POINTER(ctypes.c_uint64)
-
-    lib.pulse_load.argtypes = [
-        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint32
-    ]
-    lib.pulse_load.restype = ctypes.c_uint64
-
-    lib.pulse_free.argtypes = [ctypes.c_uint64]
-    lib.pulse_free.restype = None
-
-    lib.pulse_n_vocab.argtypes = [ctypes.c_uint64]
-    lib.pulse_n_vocab.restype = ctypes.c_int64
-
-    lib.pulse_clear_cache.argtypes = [ctypes.c_uint64]
-    lib.pulse_clear_cache.restype = ctypes.c_int32
-
-    lib.pulse_encode.argtypes = [
-        ctypes.c_uint64,
-        ctypes.c_void_p,
-        ctypes.c_size_t,
-        ctypes.c_uint32,
-        c_u32_p,
-        ctypes.c_size_t,
-        c_u64_p,
-        ctypes.c_size_t,
-    ]
-    lib.pulse_encode.restype = ctypes.c_int32
-
-    lib.pulse_copy_last_tokens.argtypes = [
-        ctypes.c_uint64,
-        c_u32_p,
-        ctypes.c_size_t,
-        c_u64_p,
-        ctypes.c_size_t,
-    ]
-    lib.pulse_copy_last_tokens.restype = ctypes.c_int32
-
-    lib.pulse_count_ordinary.argtypes = [
-        ctypes.c_uint64,
-        ctypes.c_void_p,
-        ctypes.c_size_t,
-        c_u64_p,
-        ctypes.c_size_t,
-    ]
-    lib.pulse_count_ordinary.restype = ctypes.c_int32
-
-    lib.pulse_decode.argtypes = [
-        ctypes.c_uint64,
-        c_u32_p,
-        ctypes.c_size_t,
-        c_u8_p,
-        ctypes.c_size_t,
-        c_u64_p,
-        ctypes.c_size_t,
-    ]
-    lib.pulse_decode.restype = ctypes.c_int32
-
-    lib.pulse_copy_last_bytes.argtypes = [
-        ctypes.c_uint64,
-        c_u8_p,
-        ctypes.c_size_t,
-        c_u64_p,
-        ctypes.c_size_t,
-    ]
-    lib.pulse_copy_last_bytes.restype = ctypes.c_int32
-
+    u8_p = ctypes.POINTER(ctypes.c_uint8)
+    u32_p = ctypes.POINTER(ctypes.c_uint32)
+    u64_p = ctypes.POINTER(ctypes.c_uint64)
+    u32, u64, sz, i32, i64, vp, cp = (
+        ctypes.c_uint32, ctypes.c_uint64, ctypes.c_size_t,
+        ctypes.c_int32, ctypes.c_int64, ctypes.c_void_p, ctypes.c_char_p,
+    )
+    sigs = (
+        ("pulse_vocab_load", [vp, sz, cp, sz, u32, u64_p, sz], i32),
+        ("pulse_vocab_free", [u64], i32),
+        ("pulse_vocab_n_vocab", [u64], i64),
+        ("pulse_vocab_added_count", [u64], i64),
+        ("pulse_vocab_added_token", [u64, u64, u8_p, sz, u64_p, sz, u32_p, sz, u32_p, sz], i32),
+        ("pulse_encoder_new", [u64, u64_p, sz], i32),
+        ("pulse_encoder_free", [u64], i32),
+        ("pulse_encoder_clear_cache", [u64], i32),
+        ("pulse_encoder_encode", [u64, vp, sz, u32, u32_p, sz, u64_p, sz], i32),
+        ("pulse_encoder_copy_last_tokens", [u64, u32_p, sz, u64_p, sz], i32),
+        ("pulse_encoder_count", [u64, vp, sz, u64_p, sz], i32),
+        ("pulse_encoder_decode", [u64, u32_p, sz, u8_p, sz, u64_p, sz], i32),
+        ("pulse_encoder_copy_last_bytes", [u64, u8_p, sz, u64_p, sz], i32),
+    )
+    for name, argtypes, restype in sigs:
+        fn = getattr(lib, name)
+        fn.argtypes = argtypes
+        fn.restype = restype
     return lib
 
 
@@ -206,67 +162,158 @@ def _bytes_ptr(buf: Union[bytes, bytearray, memoryview]) -> Tuple[int, int, obje
         if len(buf) == 0:
             return 0, 0, buf
         return ctypes.cast(ctypes.c_char_p(buf), ctypes.c_void_p).value or 0, len(buf), buf
-    mv = memoryview(buf).cast("B")
-    if len(mv) == 0:
+    mv = memoryview(buf)
+    if mv.nbytes == 0:
         return 0, 0, mv
-    if mv.readonly or not mv.c_contiguous:
+    if not mv.c_contiguous or mv.readonly:
         b = mv.tobytes()
         return ctypes.cast(ctypes.c_char_p(b), ctypes.c_void_p).value or 0, len(b), b
-    arr = (ctypes.c_uint8 * len(mv)).from_buffer(mv)
-    return ctypes.addressof(arr), len(mv), arr
+    mv_b = mv.cast("B")
+    arr = (ctypes.c_uint8 * len(mv_b)).from_buffer(mv_b)
+    return ctypes.addressof(arr), len(mv_b), arr
 
 
 def _check_status(status: int, op: str) -> None:
     if status == _STATUS_OK:
         return
     if status == _STATUS_INVALID_HANDLE:
-        raise RuntimeError(f"{op}: invalid, freed, or busy pulse handle")
+        raise RuntimeError(f"{op}: invalid or freed pulse handle")
+    if status == _STATUS_BUSY:
+        raise RuntimeError(f"{op}: pulse handle is busy on another thread")
     if status == _STATUS_INVALID_ARG:
         raise ValueError(f"{op}: invalid FFI argument")
+    if status == _STATUS_ALLOC_FAILED:
+        raise MemoryError(f"{op}: failed to allocate pulse handle")
     raise RuntimeError(f"{op}: unexpected FFI status {status}")
 
 
-class Encoding:
-    """Thread-safe, drop-in tiktoken-compatible Encoding backed by Blood's `libpulse.so`."""
+def _read_added_tokens(vocab_handle: int) -> Tuple[Dict[str, int], Dict[str, int]]:
+    lib = _lib()
+    count = int(lib.pulse_vocab_added_count(vocab_handle))
+    if count < 0:
+        raise RuntimeError("pulse_vocab_added_count: invalid pulse vocab handle")
+    specials: Dict[str, int] = {}
+    ordinary: Dict[str, int] = {}
+    cap = 128
+    buf = (ctypes.c_uint8 * cap)()
+    out_len = (ctypes.c_uint64 * 1)()
+    out_id = (ctypes.c_uint32 * 1)()
+    out_special = (ctypes.c_uint32 * 1)()
+    for idx in range(count):
+        st = lib.pulse_vocab_added_token(
+            vocab_handle, idx, buf, cap, out_len, 1, out_id, 1, out_special, 1
+        )
+        if st == _STATUS_BUFFER_TOO_SMALL:
+            cap = max(int(out_len[0]), cap * 2)
+            buf = (ctypes.c_uint8 * cap)()
+            st = lib.pulse_vocab_added_token(
+                vocab_handle, idx, buf, cap, out_len, 1, out_id, 1, out_special, 1
+            )
+        _check_status(st, "pulse_vocab_added_token")
+        text = bytes(memoryview(buf)[: int(out_len[0])]).decode("utf-8")
+        if out_special[0]:
+            specials[text] = int(out_id[0])
+        else:
+            ordinary[text] = int(out_id[0])
+    return specials, ordinary
 
-    def __init__(
-        self,
-        name: str,
-        handle: int,
-        special_tokens: Optional[Dict[str, int]] = None,
-        eot_token: Optional[int] = None,
-        ordinary_added: Optional[Dict[str, int]] = None,
-    ):
-        if handle == 0:
-            raise ValueError(f"Failed to load vocabulary for {name!r}")
-        self.name = name
-        self._handle = handle
-        self._lock = threading.Lock()
-        self._special_tokens: Dict[str, int] = dict(special_tokens or {})
-        self._ordinary_added: Dict[str, int] = dict(ordinary_added or {})
-        self._eot_token = eot_token
-        self._tok_cap = 4096
-        self._tok_buf = (ctypes.c_uint32 * self._tok_cap)()
-        self._byte_cap = 16384
-        self._byte_buf = (ctypes.c_uint8 * self._byte_cap)()
-        self._out_len = (ctypes.c_uint64 * 1)()
+
+class _ThreadEncoder:
+    """Per-thread Blood encoder handle and reusable FFI scratch buffers."""
+
+    __slots__ = ("handle", "cache_gen", "tok_cap", "tok_buf", "byte_cap", "byte_buf", "out_len")
+
+    def __init__(self, vocab_handle: int, cache_gen: int):
+        out_handle = (ctypes.c_uint64 * 1)()
+        st = _lib().pulse_encoder_new(vocab_handle, out_handle, 1)
+        _check_status(st, "pulse_encoder_new")
+        self.handle = int(out_handle[0])
+        self.cache_gen = cache_gen
+        self.tok_cap = 4096
+        self.tok_buf = (ctypes.c_uint32 * self.tok_cap)()
+        self.byte_cap = 16384
+        self.byte_buf = (ctypes.c_uint8 * self.byte_cap)()
+        self.out_len = (ctypes.c_uint64 * 1)()
 
     def __del__(self):
-        h = getattr(self, "_handle", 0)
+        h = getattr(self, "handle", 0)
         if h:
-            self._handle = 0
+            self.handle = 0
             try:
-                _lib().pulse_free(h)
+                _lib().pulse_encoder_free(h)
+            except Exception:
+                pass
+
+    def ensure_tok_buf(self, needed: int) -> None:
+        if needed > self.tok_cap:
+            new_cap = max(needed, self.tok_cap * 2)
+            self.tok_buf = (ctypes.c_uint32 * new_cap)()
+            self.tok_cap = new_cap
+
+    def ensure_byte_buf(self, needed: int) -> None:
+        if needed > self.byte_cap:
+            new_cap = max(needed, self.byte_cap * 2)
+            self.byte_buf = (ctypes.c_uint8 * new_cap)()
+            self.byte_cap = new_cap
+
+
+class Encoding:
+    """Thread-safe, drop-in tiktoken-compatible Encoding backed by Blood's `libpulse.so`.
+
+    Shares one immutable Blood vocabulary across all threads while giving each thread
+    its own lock-free Blood encoder handle and output buffers.
+    """
+
+    def __init__(self, name: str, vocab_handle: int):
+        if vocab_handle == 0:
+            raise ValueError(f"Failed to load vocabulary for {name!r}")
+        self.name = name
+        self._vocab_handle = vocab_handle
+        self._local = threading.local()
+        self._cache_gen = 0
+        self._lock = threading.Lock()
+        self._n_vocab = int(_lib().pulse_vocab_n_vocab(vocab_handle))
+        if self._n_vocab < 0:
+            raise RuntimeError("Invalid pulse vocabulary handle")
+        specials, ordinary = _read_added_tokens(vocab_handle)
+        self._special_tokens: Dict[str, int] = specials
+        self._ordinary_added: Dict[str, int] = ordinary
+        self._eot_token: Optional[int] = specials.get("<|endoftext|>")
+        self._regex_cache: Dict[FrozenSet[str], re.Pattern[str]] = {}
+
+    def close(self) -> None:
+        """Releases the vocabulary handle and the current thread's encoder handle."""
+        enc: Optional[_ThreadEncoder] = getattr(self._local, "enc", None)
+        if enc is not None:
+            self._local.enc = None
+            h_enc = enc.handle
+            if h_enc:
+                enc.handle = 0
+                _lib().pulse_encoder_free(h_enc)
+        with self._lock:
+            h = self._vocab_handle
+            if h:
+                self._vocab_handle = 0
+                _lib().pulse_vocab_free(h)
+
+    def __enter__(self) -> "Encoding":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def __del__(self):
+        h = getattr(self, "_vocab_handle", 0)
+        if h:
+            self._vocab_handle = 0
+            try:
+                _lib().pulse_vocab_free(h)
             except Exception:
                 pass
 
     @property
     def n_vocab(self) -> int:
-        with self._lock:
-            n = int(_lib().pulse_n_vocab(self._handle))
-        if n < 0:
-            raise RuntimeError("Invalid pulse tokenizer handle")
-        return n
+        return self._n_vocab
 
     @property
     def eot_token(self) -> Optional[int]:
@@ -277,69 +324,96 @@ class Encoding:
         return set(self._special_tokens.keys())
 
     def clear_cache(self) -> None:
-        """Clears the internal L2 pre-token cache (useful for cold-cache benchmarks)."""
+        """Clears the current thread's L2 cache immediately and marks other threads to clear on next use."""
         with self._lock:
-            st = _lib().pulse_clear_cache(self._handle)
-            _check_status(st, "pulse_clear_cache")
+            self._cache_gen += 1
+            gen = self._cache_gen
+        enc: Optional[_ThreadEncoder] = getattr(self._local, "enc", None)
+        if enc is not None:
+            st = _lib().pulse_encoder_clear_cache(enc.handle)
+            _check_status(st, "pulse_encoder_clear_cache")
+            enc.cache_gen = gen
 
-    def _ensure_tok_buf(self, needed: int) -> None:
-        if needed > self._tok_cap:
-            new_cap = max(needed, self._tok_cap * 2)
-            self._tok_buf = (ctypes.c_uint32 * new_cap)()
-            self._tok_cap = new_cap
+    def _encoder(self) -> _ThreadEncoder:
+        enc: Optional[_ThreadEncoder] = getattr(self._local, "enc", None)
+        with self._lock:
+            if self._vocab_handle == 0:
+                closed = True
+                gen = 0
+            else:
+                closed = False
+                gen = self._cache_gen
+                if enc is None:
+                    enc = _ThreadEncoder(self._vocab_handle, gen)
+                    self._local.enc = enc
+        if closed:
+            if enc is not None:
+                self._local.enc = None
+                h_enc = enc.handle
+                if h_enc:
+                    enc.handle = 0
+                    _lib().pulse_encoder_free(h_enc)
+            raise RuntimeError("Encoding has been closed")
+        assert enc is not None
+        if enc.cache_gen != gen:
+            st = _lib().pulse_encoder_clear_cache(enc.handle)
+            _check_status(st, "pulse_encoder_clear_cache")
+            enc.cache_gen = gen
+        return enc
 
-    def _ensure_byte_buf(self, needed: int) -> None:
-        if needed > self._byte_cap:
-            new_cap = max(needed, self._byte_cap * 2)
-            self._byte_buf = (ctypes.c_uint8 * new_cap)()
-            self._byte_cap = new_cap
+    def _compiled_pattern(self, tokens: Iterable[str]) -> re.Pattern[str]:
+        key = frozenset(tokens)
+        pat = self._regex_cache.get(key)
+        if pat is None:
+            compiled = re.compile("|".join(re.escape(s) for s in sorted(key, key=len, reverse=True)))
+            with self._lock:
+                pat = self._regex_cache.setdefault(key, compiled)
+        return pat
 
-    def _encode_raw_locked(self, raw: Union[bytes, bytearray, memoryview], with_special: bool) -> int:
+    def _encode_raw(self, enc: _ThreadEncoder, raw: Union[bytes, bytearray, memoryview], with_special: bool) -> int:
         lib = _lib()
         ptr, length, _keep = _bytes_ptr(raw)
-        st = lib.pulse_encode(
-            self._handle, ptr, length, with_special, self._tok_buf, self._tok_cap, self._out_len, 1
+        st = lib.pulse_encoder_encode(
+            enc.handle, ptr, length, 1 if with_special else 0, enc.tok_buf, enc.tok_cap, enc.out_len, 1
         )
         if st == _STATUS_BUFFER_TOO_SMALL:
-            needed = int(self._out_len[0])
-            self._ensure_tok_buf(needed)
-            st = lib.pulse_copy_last_tokens(self._handle, self._tok_buf, self._tok_cap, self._out_len, 1)
-        _check_status(st, "pulse_encode")
-        return int(self._out_len[0])
+            needed = int(enc.out_len[0])
+            enc.ensure_tok_buf(needed)
+            st = lib.pulse_encoder_copy_last_tokens(enc.handle, enc.tok_buf, enc.tok_cap, enc.out_len, 1)
+        _check_status(st, "pulse_encoder_encode")
+        return int(enc.out_len[0])
 
     def encode_ordinary(self, text: str) -> List[int]:
-        raw = text.encode("utf-8")
-        return self.encode_ordinary_bytes(raw)
+        return self.encode_ordinary_bytes(text.encode("utf-8"))
 
     def encode_ordinary_bytes(self, raw: Union[bytes, bytearray, memoryview]) -> List[int]:
-        with self._lock:
-            n = self._encode_raw_locked(raw, with_special=False)
-            return self._tok_buf[:n]
+        enc = self._encoder()
+        n = self._encode_raw(enc, raw, with_special=False)
+        return enc.tok_buf[:n]
 
     def encode_ordinary_array(self, raw: Union[bytes, bytearray, memoryview]) -> array.array:
         """Returns a copy-safe `array.array('I')` of uint32 token IDs (avoids Python int boxing)."""
-        with self._lock:
-            n = self._encode_raw_locked(raw, with_special=False)
-            out = array.array("I")
-            out.frombytes(memoryview(self._tok_buf).cast("B")[: n * 4])
-            return out
+        enc = self._encoder()
+        n = self._encode_raw(enc, raw, with_special=False)
+        out = array.array("I")
+        out.frombytes(memoryview(enc.tok_buf).cast("B")[: n * 4])
+        return out
 
     def count_ordinary(self, text: str) -> int:
-        raw = text.encode("utf-8")
-        return self.count_ordinary_bytes(raw)
+        return self.count_ordinary_bytes(text.encode("utf-8"))
 
     def count_ordinary_bytes(self, raw: Union[bytes, bytearray, memoryview]) -> int:
-        with self._lock:
-            ptr, length, _keep = _bytes_ptr(raw)
-            st = _lib().pulse_count_ordinary(self._handle, ptr, length, self._out_len, 1)
-            _check_status(st, "pulse_count_ordinary")
-            return int(self._out_len[0])
+        enc = self._encoder()
+        ptr, length, _keep = _bytes_ptr(raw)
+        st = _lib().pulse_encoder_count(enc.handle, ptr, length, enc.out_len, 1)
+        _check_status(st, "pulse_encoder_count")
+        return int(enc.out_len[0])
 
     def encode(
         self,
         text: str,
         *,
-        allowed_special: Union[Literal["all"], Collection[str]] = set(),
+        allowed_special: Union[Literal["all"], Collection[str]] = frozenset(),
         disallowed_special: Union[Literal["all"], Collection[str]] = "all",
     ) -> List[int]:
         """Encodes `text` following OpenAI `tiktoken`'s `allowed_special` / `disallowed_special` contract."""
@@ -354,8 +428,7 @@ class Encoding:
             disallowed = set(disallowed_special)
 
         if disallowed:
-            pattern = "|".join(re.escape(s) for s in sorted(disallowed, key=len, reverse=True))
-            m = re.search(pattern, text)
+            m = self._compiled_pattern(disallowed).search(text)
             if m:
                 raise ValueError(
                     f"Encountered text corresponding to disallowed special token {m.group(0)!r}.\n"
@@ -370,18 +443,16 @@ class Encoding:
 
         # Fast path: all configured special tokens are allowed -> handle entirely inside Blood FFI.
         if allowed >= set(self._special_tokens.keys()):
-            raw = text.encode("utf-8")
-            with self._lock:
-                n = self._encode_raw_locked(raw, with_special=True)
-                return self._tok_buf[:n]
+            enc = self._encoder()
+            n = self._encode_raw(enc, text.encode("utf-8"), with_special=True)
+            return enc.tok_buf[:n]
 
         # Subset of special tokens allowed -> split longest-match in Python (including ordinary added tokens), encode spans in Blood.
         allowed_map = {s: self._special_tokens[s] for s in allowed if s in self._special_tokens}
         if not allowed_map:
             return self.encode_ordinary(text)
         active_map = {**self._ordinary_added, **allowed_map}
-        active = sorted(active_map, key=len, reverse=True)
-        pat = re.compile("|".join(re.escape(s) for s in active))
+        pat = self._compiled_pattern(active_map.keys())
         out: List[int] = []
         pos = 0
         for m in pat.finditer(text):
@@ -394,35 +465,24 @@ class Encoding:
         return out
 
     def encode_ordinary_batch(self, texts: Sequence[str], *, num_threads: int = 8) -> List[List[int]]:
-        if num_threads <= 1 or len(texts) <= 1:
-            return [self.encode_ordinary(t) for t in texts]
-        with ThreadPoolExecutor(max_workers=num_threads) as pool:
-            return list(pool.map(self.encode_ordinary, texts))
+        return _map_batch(self.encode_ordinary, texts, num_threads)
 
     def encode_batch(
         self,
         texts: Sequence[str],
         *,
         num_threads: int = 8,
-        allowed_special: Union[Literal["all"], Collection[str]] = set(),
+        allowed_special: Union[Literal["all"], Collection[str]] = frozenset(),
         disallowed_special: Union[Literal["all"], Collection[str]] = "all",
     ) -> List[List[int]]:
-        if num_threads <= 1 or len(texts) <= 1:
-            return [
-                self.encode(t, allowed_special=allowed_special, disallowed_special=disallowed_special)
-                for t in texts
-            ]
-        with ThreadPoolExecutor(max_workers=num_threads) as pool:
-            return list(
-                pool.map(
-                    lambda t: self.encode(
-                        t, allowed_special=allowed_special, disallowed_special=disallowed_special
-                    ),
-                    texts,
-                )
-            )
+        return _map_batch(
+            lambda t: self.encode(t, allowed_special=allowed_special, disallowed_special=disallowed_special),
+            texts,
+            num_threads,
+        )
 
     def decode_bytes(self, tokens: Iterable[int]) -> bytes:
+        enc = self._encoder()
         tok_list = tokens if isinstance(tokens, (list, tuple)) else list(tokens)
         n_toks = len(tok_list)
         if n_toks == 0:
@@ -431,18 +491,17 @@ class Encoding:
             if t < 0 or t > 0xFFFF_FFFF:
                 raise ValueError(f"Token ID out of uint32 range: {t}")
         arr = (ctypes.c_uint32 * n_toks)(*tok_list)
-        with self._lock:
-            lib = _lib()
-            st = lib.pulse_decode(self._handle, arr, n_toks, self._byte_buf, self._byte_cap, self._out_len, 1)
-            if st == _STATUS_BUFFER_TOO_SMALL:
-                needed = int(self._out_len[0])
-                self._ensure_byte_buf(needed)
-                st = lib.pulse_copy_last_bytes(self._handle, self._byte_buf, self._byte_cap, self._out_len, 1)
-            if st == _STATUS_UNKNOWN_TOKEN:
-                raise KeyError(f"Invalid token for decoding: {self._out_len[0]}")
-            _check_status(st, "pulse_decode")
-            n = int(self._out_len[0])
-            return bytes(memoryview(self._byte_buf)[:n])
+        lib = _lib()
+        st = lib.pulse_encoder_decode(enc.handle, arr, n_toks, enc.byte_buf, enc.byte_cap, enc.out_len, 1)
+        if st == _STATUS_BUFFER_TOO_SMALL:
+            needed = int(enc.out_len[0])
+            enc.ensure_byte_buf(needed)
+            st = lib.pulse_encoder_copy_last_bytes(enc.handle, enc.byte_buf, enc.byte_cap, enc.out_len, 1)
+        if st == _STATUS_UNKNOWN_TOKEN:
+            raise KeyError(f"Invalid token for decoding: {enc.out_len[0]}")
+        _check_status(st, "pulse_encoder_decode")
+        n = int(enc.out_len[0])
+        return bytes(memoryview(enc.byte_buf)[:n])
 
     def decode(self, tokens: Iterable[int], errors: str = "replace") -> str:
         return self.decode_bytes(tokens).decode("utf-8", errors=errors)
@@ -450,10 +509,14 @@ class Encoding:
     def decode_batch(
         self, batch: Sequence[Iterable[int]], *, errors: str = "replace", num_threads: int = 8
     ) -> List[str]:
-        if num_threads <= 1 or len(batch) <= 1:
-            return [self.decode(toks, errors=errors) for toks in batch]
-        with ThreadPoolExecutor(max_workers=num_threads) as pool:
-            return list(pool.map(lambda toks: self.decode(toks, errors=errors), batch))
+        return _map_batch(lambda toks: self.decode(toks, errors=errors), batch, num_threads)
+
+
+def _map_batch(fn, items: Sequence, num_threads: int) -> list:
+    if num_threads <= 1 or len(items) <= 1:
+        return [fn(x) for x in items]
+    with ThreadPoolExecutor(max_workers=num_threads) as pool:
+        return list(pool.map(fn, items))
 
 
 def _download_verified(url: str, expected_sha256: str, dest: str) -> None:
@@ -481,47 +544,35 @@ def _download_verified(url: str, expected_sha256: str, dest: str) -> None:
 
 
 def _load_vocab(data: bytes, name: str, *, hf_json: bool) -> int:
-    encoding = name.encode("utf-8")
-    return _lib().pulse_load(data, len(data), encoding, len(encoding), hf_json)
+    encoding = b"" if hf_json else name.encode("utf-8")
+    out_handle = (ctypes.c_uint64 * 1)()
+    st = _lib().pulse_vocab_load(
+        data, len(data), encoding, len(encoding), 1 if hf_json else 0, out_handle, 1
+    )
+    if st != _STATUS_OK:
+        reason = _LOAD_ERROR_MESSAGES.get(st, f"FFI status {st}")
+        raise ValueError(f"Failed to load vocabulary for {name!r}: {reason}")
+    return int(out_handle[0])
 
 
-def from_tiktoken_file(path: str, name: str = "cl100k_base") -> Encoding:
+def from_tiktoken_file(path: Union[str, os.PathLike[str]], name: str = "cl100k_base") -> Encoding:
     with open(path, "rb") as f:
         handle = _load_vocab(f.read(), name, hf_json=False)
-    meta = _OFFICIAL_VOCABS.get("r50k_base" if name == "gpt2" else name)
-    specials = meta[2] if meta else {}
-    eot = meta[3] if meta else None
-    return Encoding(name, handle, special_tokens=specials, eot_token=eot)
+    return Encoding(name, handle)
 
 
-def from_hf_json(path: str, name: str = "qwen2.5") -> Encoding:
+def from_hf_json(path: Union[str, os.PathLike[str]], name: Optional[str] = None) -> Encoding:
+    label = name or os.path.basename(os.fspath(path))
     with open(path, "rb") as f:
-        data = f.read()
-    handle = _load_vocab(data, name, hf_json=True)
-    if handle == 0:
-        raise ValueError(f"Failed to load vocabulary for {name!r}")
-    # Extract special and ordinary added token metadata for `allowed_special` / `disallowed_special` parity
-    specials: Dict[str, int] = {}
-    ordinary_added: Dict[str, int] = {}
-    try:
-        parsed = json.loads(data)
-        for tok in parsed.get("added_tokens", []):
-            if "content" in tok and "id" in tok:
-                if tok.get("special"):
-                    specials[tok["content"]] = int(tok["id"])
-                else:
-                    ordinary_added[tok["content"]] = int(tok["id"])
-    except Exception:
-        pass
-    eot = specials.get("<|endoftext|>")
-    return Encoding(name, handle, special_tokens=specials, eot_token=eot, ordinary_added=ordinary_added)
+        handle = _load_vocab(f.read(), label, hf_json=True)
+    return Encoding(label, handle)
 
 
 def get_encoding(name: str, cache_dir: Optional[str] = None) -> Encoding:
     meta = _OFFICIAL_VOCABS.get(name)
     if meta is None:
         raise ValueError(f"Unknown OpenAI encoding {name!r}; expected one of {sorted(_OFFICIAL_VOCABS)}")
-    url, expected_sha, _, _ = meta
+    url, expected_sha = meta
     here = os.path.dirname(os.path.abspath(__file__))
     vocab_file = os.path.basename(url)
     local_vocab = os.path.join(os.path.dirname(os.path.dirname(here)), "data", "vocabs", vocab_file)

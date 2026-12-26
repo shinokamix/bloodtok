@@ -196,13 +196,13 @@ priv fn decode_byte_level_into(utf8: [u8], mut pool: Vec<u8>) -> u16 fails { Loa
     len.to_u16()
 }
 
-/// Only accept the two pre-tokenization profiles implemented for HF.
-priv fn check_pretok(pre: std.json.Cursor, kind: PreTokKind) fails { LoadError, std.json.Bad } {
+/// Detect one of the two pre-tokenization profiles implemented for Hugging Face.
+priv fn detect_pretok(pre: std.json.Cursor) -> PreTokKind fails { LoadError, std.json.Bad } {
     let name = pre.field("type")?.as_str()?
-    if kind == .R50k && name == "ByteLevel" && !pre.bool_or("add_prefix_space", true)? && pre.bool_or("use_regex", true)? {
-        return
+    if name == "ByteLevel" && !pre.bool_or("add_prefix_space", true)? && pre.bool_or("use_regex", true)? {
+        return .R50k
     }
-    if kind != .Qwen2 || name != "Sequence" {
+    if name != "Sequence" {
         fail .BadFormat
     }
     let parts = pre.field("pretokenizers")?
@@ -218,27 +218,30 @@ priv fn check_pretok(pre: std.json.Cursor, kind: PreTokKind) fails { LoadError, 
     if parts.next_elem()? is .Some(_) {
         fail .BadFormat
     }
+    .Qwen2
 }
 
-pub fn load_hf_json_bytes(data: [u8], kind: PreTokKind) -> Tokenizer fails { LoadError } {
-    parse_hf(data, kind) catch {
+pub fn load_hf_json_bytes(data: [u8]) -> Tokenizer fails { LoadError } {
+    parse_hf(data) catch {
         std.json.Bad { .. } => fail .BadFormat,
         LoadError.InvalidRank => fail .InvalidRank,
         LoadError.BadFormat | LoadError.InvalidBase64 | LoadError.UnknownEncoding => fail .BadFormat,
     }
 }
 
-priv fn parse_hf(source: [u8], kind: PreTokKind) -> Tokenizer fails { std.json.Bad, LoadError } {
+priv fn parse_hf(source: [u8]) -> Tokenizer fails { std.json.Bad, LoadError } {
     let root = std.json.Cursor.new(source)
     let added: Vec<AddedToken> = []
     let added_ids: Map<u32, u64> = Map.new<u32, u64>()
     let nfc = false
-    let checked = false
+    let detected_kind: Option<PreTokKind> = .None
     let normalized_added = false
     while root.next_field()? is .Some(field) {
         if field.key_eq("pre_tokenizer") {
-            check_pretok(field.value, kind)?
-            checked = true
+            if detected_kind is .Some(_) {
+                fail .BadFormat
+            }
+            detected_kind = .Some(detect_pretok(field.value)?)
         } else if field.key_eq("normalizer") && !(field.value.kind()? is .Null) {
             if field.value.field("type")?.as_str()? != "NFC" {
                 fail .BadFormat
@@ -272,7 +275,8 @@ priv fn parse_hf(source: [u8], kind: PreTokKind) -> Tokenizer fails { std.json.B
             }
         }
     }
-    if !checked || !root.at_end() || (nfc && normalized_added) {
+    let .Some(kind) = detected_kind else { fail .BadFormat }
+    if !root.at_end() || (nfc && normalized_added) {
         fail .BadFormat
     }
     let model = std.json.Cursor.new(source).field("model")?
@@ -346,16 +350,28 @@ priv fn parse_hf(source: [u8], kind: PreTokKind) -> Tokenizer fails { std.json.B
         entry_rank.push(tok_id)
     }
 
-    let tok = build_tokenizer(kind, move pool, move entry_off, move entry_len, move entry_rank, move added)?
-    tok.hf = true
-    tok.nfc = nfc
-    parse_merges(data, merges_start, mut tok)?
-    tok.direct_short = verify_short_merges(tok)
+    let tok = build_tokenizer(kind, move pool, move entry_off, move entry_len, move entry_rank, move added, true, nfc)?
+    let pair_priority: Map<u64, u32> = Map.new<u64, u32>()
+    let merge_ids: Vec<u32> = []
+    parse_merges(data, merges_start, tok, mut pair_priority, mut merge_ids)?
+    let direct_short = verify_short_merges(tok, pair_priority, merge_ids.view_of())
+    tok.model = .Pair {
+        direct_short
+        nfc
+        pair_priority: move pair_priority
+        merge_ids: move merge_ids
+    }
     move tok
 }
 
 /// Hugging Face stores pairs as either "left right" or ["left", "right"].
-priv fn parse_merges(data: [u8], pos: u64, mut tok: Tokenizer) fails { LoadError } {
+priv fn parse_merges(
+    data: [u8],
+    pos: u64,
+    tok: Tokenizer,
+    mut pair_priority: Map<u64, u32>,
+    mut merge_ids: Vec<u32>,
+) fails { LoadError } {
     if pos >= data.len || data[pos] != '[' {
         fail .BadFormat
     }
@@ -363,7 +379,7 @@ priv fn parse_merges(data: [u8], pos: u64, mut tok: Tokenizer) fails { LoadError
     let text: Vec<u8> = []
     let raw: Vec<u8> = []
     while p < data.len && data[p] != ']' {
-        if tok.merge_ids.len() > 0u64 {
+        if merge_ids.len() > 0u64 {
             if data[p] != ',' {
                 fail .BadFormat
             }
@@ -393,13 +409,13 @@ priv fn parse_merges(data: [u8], pos: u64, mut tok: Tokenizer) fails { LoadError
             let _ = decode_byte_level_into(text.view_of()[0u64..i], mut raw)?
             let split = raw.len()
             let _ = decode_byte_level_into(text.view_of()[(i + 1u64)..text.len()], mut raw)?
-            add_merge(mut tok, raw.view_of(), split)?
+            add_merge(tok, raw.view_of(), split, mut pair_priority, mut merge_ids)?
             p = skip_ws(data, p)
             continue
         }
         let split = raw.len()
         let _ = decode_byte_level_into(text.view_of(), mut raw)?
-        add_merge(mut tok, raw.view_of(), split)?
+        add_merge(tok, raw.view_of(), split, mut pair_priority, mut merge_ids)?
         p = skip_ws(data, p)
     }
     if p >= data.len {
@@ -407,17 +423,23 @@ priv fn parse_merges(data: [u8], pos: u64, mut tok: Tokenizer) fails { LoadError
     }
 }
 
-priv fn add_merge(mut tok: Tokenizer, raw: [u8], split: u64) fails { LoadError } {
+priv fn add_merge(
+    tok: Tokenizer,
+    raw: [u8],
+    split: u64,
+    mut pair_priority: Map<u64, u32>,
+    mut merge_ids: Vec<u32>,
+) fails { LoadError } {
     let a = lookup_rank(tok, raw, 0u64, split)
     let b = lookup_rank(tok, raw, split, raw.len - split)
     let id = lookup_rank(tok, raw, 0u64, raw.len)
-    if a == NO_RANK || b == NO_RANK || id == NO_RANK || tok.merge_ids.len() > MAX_TOKEN_ID {
+    if a == NO_RANK || b == NO_RANK || id == NO_RANK || merge_ids.len() > MAX_TOKEN_ID {
         fail .BadFormat
     }
     let key = (a.to_u64() << 32u64) | b.to_u64()
-    if tok.pair_priority.lookup(key) is .Some(_) {
+    if pair_priority.lookup(key) is .Some(_) {
         fail .BadFormat
     }
-    tok.pair_priority.insert(key, tok.merge_ids.len().to_u32())
-    tok.merge_ids.push(id)
+    pair_priority.insert(key, merge_ids.len().to_u32())
+    merge_ids.push(id)
 }

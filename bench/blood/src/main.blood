@@ -1,0 +1,252 @@
+/// Native Blood benchmark runner for comparing Pulse against `bench/rust/`.
+/// Usage (from repository root):
+///   blood run --release pulse_bench.main -- single [-e <encoding>] <vocab_path> <corpus_path> [iters] [--uncached] [--cold]
+///   blood run --release pulse_bench.main -- batch  [-e <encoding>] <vocab_path> <jsonl_path> [iters]
+namespace pulse_bench
+
+priv const USAGE: str = "usage:
+  pulse_bench single [-e <encoding>] <vocab_path> <corpus_path> [iters] [--uncached] [--cold]
+  pulse_bench batch  [-e <encoding>] <vocab_path> <jsonl_path> [iters]"
+
+priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+    std.sys.Stdio.write_out("\n")?
+}
+
+priv fn fmt_fixed2(val_100: u64) -> str {
+    let whole: u64 = val_100 / 100u64
+    let frac: u64 = val_100 % 100u64
+    if frac < 10u64 {
+        "${whole}.0${frac}"
+    } else {
+        "${whole}.${frac}"
+    }
+}
+
+priv fn mbs_100(n_bytes: u64, ns: u64) -> u64 {
+    if ns == 0u64 {
+        return 0u64
+    }
+    (n_bytes * 95367u64) / ns
+}
+
+/// FNV-1a 64-bit hash of token IDs (matches `bench/rust/` parity verification).
+@overflow(wrap)
+priv fn fnv1a_tokens_step(seed: u64, ids: [u32]) -> u64 {
+    let h: u64 = seed
+    for i in 0u64..ids.len {
+        h = (h ^ ids[i].to_u64()) * 0x0000_0100_0000_01B3u64
+    }
+    h
+}
+
+priv fn fnv1a_tokens(ids: [u32]) -> u64 {
+    fnv1a_tokens_step(0xCBF2_9CE4_8422_2325u64, ids)
+}
+
+priv fn load_bench_vocab(vocab_path: str, enc_opt: Option<str>) -> Option<pulse.Tokenizer> needs { std.sys.Fs, std.sys.Stdio } {
+    let tok: pulse.Tokenizer = match enc_opt {
+        .Some(enc_name) => pulse.load_tiktoken_file(vocab_path, enc_name) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to read vocab file: $vocab_path")
+                return .None
+            }
+            pulse.LoadError.UnknownEncoding => {
+                std.sys.Stdio.eprintln("error: unknown tiktoken encoding: $enc_name")
+                return .None
+            }
+            pulse.LoadError.BadFormat | pulse.LoadError.InvalidBase64 | pulse.LoadError.InvalidRank => {
+                std.sys.Stdio.eprintln("error: failed to parse tiktoken file: $vocab_path")
+                return .None
+            }
+        }
+        .None => pulse.load_hf_json_file(vocab_path) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to read vocab file: $vocab_path")
+                return .None
+            }
+            pulse.LoadError.BadFormat | pulse.LoadError.InvalidBase64 | pulse.LoadError.InvalidRank | pulse.LoadError.UnknownEncoding => {
+                std.sys.Stdio.eprintln("error: failed to parse Hugging Face tokenizer.json: $vocab_path")
+                return .None
+            }
+        }
+    }
+    .Some(move tok)
+}
+
+priv fn run_single(label: str, vocab_path: str, enc_opt: Option<str>, corpus_path: str, iters: u64, use_cache: bool, cold_cache: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if iters == 0u64 {
+        std.sys.Stdio.eprintln("error: iters must be >= 1")
+        return 2u8
+    }
+    let t0: u64 = std.perf.now_ns()
+    let .Some(tok) = load_bench_vocab(vocab_path, enc_opt) else { return 1u8 }
+    let load_ns: u64 = std.perf.now_ns() - t0
+    let load_ms_10: u64 = load_ns / 100_000u64
+
+    let raw = std.sys.Fs.read(corpus_path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: failed to read corpus")
+            return 1u8
+        }
+    }
+    let bytes: [u8] = raw.view_of()
+    let n_bytes: u64 = bytes.len
+
+    let encoder = tok.encoder(use_cache)
+    let out: Vec<u32> = Vec.with_capacity<u32>((n_bytes >> 2u64) + 64u64)
+    encoder.encode_into(bytes, mut out)
+    let n_tokens: u64 = out.len()
+    let checksum: u64 = fnv1a_tokens(out.view_of())
+
+    let times: Vec<u64> = Vec.with_capacity<u64>(iters)
+    let allocs_before: u64 = std.perf.heap_allocs()
+    for _ in 0u64..iters {
+        out.clear()
+        if cold_cache {
+            encoder.clear_cache()
+        }
+        let s0: u64 = std.perf.now_ns()
+        encoder.encode_into(bytes, mut out)
+        let dt: u64 = std.perf.now_ns() - s0
+        times.push(dt)
+    }
+    let hot_allocs: u64 = std.perf.heap_allocs() - allocs_before
+    times.sort()
+    let best_ns: u64 = times[0u64]
+    let med_ns: u64 = times[iters / 2u64]
+
+    let mode: str = if !use_cache { "uncached" } else if cold_cache { "cold" } else { "warm" }
+    let med_s: str = fmt_fixed2(mbs_100(n_bytes, med_ns))
+    let best_s: str = fmt_fixed2(mbs_100(n_bytes, best_ns))
+    let hash_hex: str = std.text.fmt_hex_u64_upper(checksum, 16u64)
+
+    write_line("encoding=$label mode=$mode load=${load_ms_10 / 10u64}.${load_ms_10 % 10u64}ms bytes=$n_bytes tokens=$n_tokens fnv1a=$hash_hex hot_allocs=$hot_allocs med=${med_s}MB/s best=${best_s}MB/s") catch {
+        std.sys.IoError { .. } => return 1u8
+    }
+    0u8
+}
+
+priv fn run_batch(label: str, vocab_path: str, enc_opt: Option<str>, jsonl_path: str, iters: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if iters == 0u64 {
+        std.sys.Stdio.eprintln("error: iters must be >= 1")
+        return 2u8
+    }
+    let .Some(tok) = load_bench_vocab(vocab_path, enc_opt) else { return 1u8 }
+    let raw: str = std.sys.Fs.read_text(jsonl_path) catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("error: jsonl read"); return 1u8 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("error: jsonl utf8"); return 1u8 }
+    }
+    let lines: Vec<str> = raw.lines()
+    let docs: Vec<str> = Vec.with_capacity<str>(lines.len())
+    let total_bytes: u64 = 0u64
+    for i in 0u64..lines.len() {
+        let line: str = lines[i]
+        if line.is_empty() {
+            continue
+        }
+        let s: str = std.json.decode<str>(line) catch {
+            std.json.Bad { .. } => line.clone()
+        }
+        total_bytes += s.len()
+        docs.push(move s)
+    }
+    let w: Vec<Vec<u32>> = tok.encode_batch(docs.view_of())
+    let total_toks: u64 = 0u64
+    let batch_hash: u64 = 0xCBF2_9CE4_8422_2325u64
+    for i in 0u64..w.len() {
+        let row: [u32] = w[i].view_of()
+        total_toks += row.len
+        batch_hash = fnv1a_tokens_step(batch_hash, row)
+    }
+
+    let times: Vec<u64> = Vec.with_capacity<u64>(iters)
+    for _ in 0u64..iters {
+        let s0: u64 = std.perf.now_ns()
+        let res: Vec<Vec<u32>> = tok.encode_batch(docs.view_of())
+        let dt: u64 = std.perf.now_ns() - s0
+        let _ = res.len()
+        times.push(dt)
+    }
+    times.sort()
+    let best_ns: u64 = times[0u64]
+    let med_ns: u64 = times[iters / 2u64]
+    let med_s: str = fmt_fixed2(mbs_100(total_bytes, med_ns))
+    let best_s: str = fmt_fixed2(mbs_100(total_bytes, best_ns))
+    let hash_hex: str = std.text.fmt_hex_u64_upper(batch_hash, 16u64)
+    write_line("encoding=$label mode=batch_mt docs=${docs.len()} bytes=$total_bytes tokens=$total_toks fnv1a=$hash_hex med=${med_s}MB/s best=${best_s}MB/s") catch {
+        std.sys.IoError { .. } => return 1u8
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args: Vec<str> = std.os.args()
+        if args.len() >= 1u64 && (args[0u64] == "-h" || args[0u64] == "--help") {
+            write_line(USAGE) catch { std.sys.IoError { .. } => return 1u8 }
+            return 0u8
+        }
+        if args.len() < 3u64 {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2u8
+        }
+        let sub = args[0u64]
+        if sub != "single" && sub != "batch" {
+            std.sys.Stdio.eprintln("error: unknown bench subcommand: $sub")
+            std.sys.Stdio.eprintln(USAGE)
+            return 2u8
+        }
+        let enc_opt: Option<str> = .None
+        let use_cache: bool = true
+        let cold_cache: bool = false
+        let pos: Vec<str> = []
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "-h" || a == "--help" {
+                write_line(USAGE) catch { std.sys.IoError { .. } => return 1u8 }
+                return 0u8
+            } else if a == "-e" || a == "--encoding" {
+                if i + 1u64 >= args.len() {
+                    std.sys.Stdio.eprintln("error: $a requires an encoding name")
+                    return 2u8
+                }
+                i += 1u64
+                enc_opt = .Some(args[i].clone())
+            } else if a == "--uncached" && sub == "single" {
+                use_cache = false
+            } else if a == "--cold" && sub == "single" {
+                cold_cache = true
+            } else if a.starts_with("-") {
+                std.sys.Stdio.eprintln("error: unknown flag: $a")
+                return 2u8
+            } else {
+                pos.push(a.clone())
+            }
+            i += 1u64
+        }
+        if pos.len() < 2u64 || pos.len() > 3u64 {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2u8
+        }
+        let iters: u64 = if pos.len() == 3u64 {
+            std.num.parse_u64(pos[2u64]) catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    std.sys.Stdio.eprintln("error: invalid iteration count")
+                    return 2u8
+                }
+            }
+        } else {
+            7u64
+        }
+        let label = match enc_opt {
+            .Some(e) => e.clone(),
+            .None => pos[0u64].clone(),
+        }
+        if sub == "single" {
+            return run_single(label, pos[0u64], enc_opt, pos[1u64], iters, use_cache, cold_cache)
+        }
+        run_batch(label, pos[0u64], enc_opt, pos[1u64], iters)
+    }
+}

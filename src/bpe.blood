@@ -25,19 +25,27 @@ priv fn empty_cache_slot() -> CacheSlot {
 }
 
 /// One worker owns these buffers for the lifetime of its encoder.
-priv struct Scratch {
-    part_rank: Vec<u32>
-    prev_idx: Vec<u32>
-    next_idx: Vec<u32>
-    merges: Vec<u64>
+pub struct Scratch {
+    priv part_rank: Vec<u32>
+    priv prev_idx: Vec<u32>
+    priv next_idx: Vec<u32>
+    priv merges: Vec<u64>
     /// End offsets passed from SIMD pre-tokenization to the merge loop.
-    spans: Vec<u64>
+    priv spans: Vec<u64>
     /// 4 KiB L1-resident Swiss tags (`CACHE_SIZE + 16`, mirrored tail). `0x00` = empty, `0x80 | h2` = live.
-    cache_ctrl: Vec<u8>
+    priv cache_ctrl: Vec<u8>
     /// 128 KiB L2-resident 32B slots (`CACHE_SIZE + 16`, mirrored tail).
-    cache_slots: Vec<CacheSlot>
+    priv cache_slots: Vec<CacheSlot>
     /// Pre-reserved flat buffer for multi-token cache entries with > 3 tokens (0 hot allocs).
-    cache_spill: Vec<u32>
+    priv cache_spill: Vec<u32>
+}
+
+pub fn Scratch.new(enable_cache: bool = true) -> Scratch {
+    make_scratch(enable_cache)
+}
+
+pub fn Scratch.clear_cache(mut s: Scratch) {
+    reset_cache(mut s)
 }
 
 priv fn reset_cache(mut s: Scratch) {
@@ -72,10 +80,13 @@ priv fn make_scratch(enable_cache: bool) -> Scratch {
 }
 
 priv fn merge_piece(tok: Tokenizer, data: [u8], start: u64, len: u64, mut scratch: Scratch, mut out: Vec<u32>) {
-    if tok.hf {
-        encode_hf_piece(tok, data[start..(start + len)], mut scratch, mut out)
-    } else {
-        bpe_merge_short(tok, data, start, len, mut out)
+    match tok.model {
+        .Pair { pair_priority, merge_ids, .. } => {
+            encode_hf_piece(tok, pair_priority, merge_ids.view_of(), data[start..(start + len)], mut scratch, mut out)
+        }
+        .Rank { byte_pair_ranks } => {
+            bpe_merge_short(tok, byte_pair_ranks.view_of(), data, start, len, mut out)
+        }
     }
 }
 
@@ -147,10 +158,14 @@ priv fn encode_multitok_cached(
         let t2: u32 = if produced > 2u64 { out[out_before + 2u64] } else { 0u32 }
         CacheSlot { k0, k1, t0, t1, t2, cnt: produced.to_u32() }
     } else {
-        let cur_spill: u64 = scratch.cache_spill.len()
-        if cur_spill + produced > CACHE_SPILL_CAP {
+        if produced > CACHE_SPILL_CAP {
             return
         }
+        if scratch.cache_spill.len() + produced > CACHE_SPILL_CAP {
+            reset_cache(mut scratch)
+            idx = home
+        }
+        let cur_spill: u64 = scratch.cache_spill.len()
         for si in 0u64..produced {
             scratch.cache_spill.push(out[out_before + si])
         }
@@ -242,28 +257,32 @@ priv fn encode_piece(
         return
     }
 
-    if tok.hf {
-        encode_hf_piece(tok, data[start..(start + len)], mut scratch, mut out)
-        return
-    }
-    let whole: u32 = lookup_long(tok, data, start, len)
-    if whole != NO_RANK {
-        out.push(whole)
-        return
-    }
-    if len <= 31u64 && scratch.cache_ctrl.len() > 0u64 {
-        let h0: u64 = std.hash.wyhash(data[start..(start + len)], 0x517C_C1B7_2722_0A95u64)
-        let h1: u64 = std.hash.wyhash(data[start..(start + len)], FIB_MUL)
-        let k0: u64 = h0
-        let k1: u64 = (len << 56u64) | (h1 & 0x00FF_FFFF_FFFF_FFFFu64)
-        let h: u64 = std.hash.mix64(k0 ^ k1)
-        encode_multitok_cached(tok, data, start, len, k0, k1, h, mut scratch, mut out)
-        return
-    }
-    if len <= 64u64 {
-        bpe_merge_short(tok, data, start, len, mut out)
-    } else {
-        bpe_merge_long(tok, data, start, len, mut scratch, mut out)
+    match tok.model {
+        .Pair { pair_priority, merge_ids, .. } => {
+            encode_hf_piece(tok, pair_priority, merge_ids.view_of(), data[start..(start + len)], mut scratch, mut out)
+            return
+        }
+        .Rank { byte_pair_ranks } => {
+            let whole: u32 = lookup_long(tok, data, start, len)
+            if whole != NO_RANK {
+                out.push(whole)
+                return
+            }
+            if len <= 31u64 && scratch.cache_ctrl.len() > 0u64 {
+                let h0: u64 = std.hash.wyhash(data[start..(start + len)], 0x517C_C1B7_2722_0A95u64)
+                let h1: u64 = std.hash.wyhash(data[start..(start + len)], FIB_MUL)
+                let k0: u64 = h0
+                let k1: u64 = (len << 56u64) | (h1 & 0x00FF_FFFF_FFFF_FFFFu64)
+                let h: u64 = std.hash.mix64(k0 ^ k1)
+                encode_multitok_cached(tok, data, start, len, k0, k1, h, mut scratch, mut out)
+                return
+            }
+            if len <= 64u64 {
+                bpe_merge_short(tok, byte_pair_ranks.view_of(), data, start, len, mut out)
+            } else {
+                bpe_merge_long(tok, byte_pair_ranks.view_of(), data, start, len, mut scratch, mut out)
+            }
+        }
     }
 }
 
@@ -272,10 +291,9 @@ priv fn encode_piece(
 /// left to right, leaving room for all 24 bits of a loaded token ID.
 @inline(never)
 @overflow(wrap)
-priv fn bpe_merge_short(tok: Tokenizer, data: [u8], start: u64, len: u64, mut out: Vec<u32>) {
+priv fn bpe_merge_short(tok: Tokenizer, grid: [u32], data: [u8], start: u64, len: u64, mut out: Vec<u32>) {
     let ranks: [u32; 64] = [NO_RANK; 64]
     let ids: [u32; 64] = [0u32; 64]
-    let grid: [u32] = tok.byte_pair_ranks.view_of()
     let live: u64 = std.u64.MAX >> (64u64 - len)
     let first: u8 = data[start]
     ids[0u64] = tok.byte_ranks[first.to_u64()]
@@ -373,6 +391,7 @@ priv fn pop_merge(mut heap: Vec<u64>) -> (u32, u32) {
 @overflow(wrap)
 priv fn bpe_merge_long(
     tok: Tokenizer,
+    pair_grid: [u32],
     data: [u8],
     start: u64,
     len: u64,
@@ -384,7 +403,6 @@ priv fn bpe_merge_long(
     scratch.next_idx.clear()
     scratch.merges.clear()
 
-    let pair_grid: [u32] = tok.byte_pair_ranks.view_of()
     for i in 0u64..len {
         scratch.prev_idx.push(if i == 0u64 { NO_RANK } else { (i - 1u64).to_u32() })
         scratch.next_idx.push((i + 1u64).to_u32())

@@ -23,7 +23,7 @@ priv fn special_tokens_for(name: str) -> Vec<AddedToken> {
     } else if name == "o200k_base" {
         s.push(AddedToken { special: true, text: "<|endoftext|>", id: 199999u32 })
         s.push(AddedToken { special: true, text: "<|endofprompt|>", id: 200018u32 })
-    } else if name == "r50k_base" || name == "p50k_base" || name == "gpt2" {
+    } else if name == "r50k_base" || name == "p50k_base" {
         s.push(AddedToken { special: true, text: "<|endoftext|>", id: 50256u32 })
     } else if name == "p50k_edit" {
         s.push(AddedToken { special: true, text: "<|endoftext|>", id: 50256u32 })
@@ -41,11 +41,8 @@ priv fn pretok_kind_for(name: str) -> PreTokKind fails { LoadError } {
     if name == "o200k_base" {
         return .O200k
     }
-    if name == "r50k_base" || name == "p50k_base" || name == "p50k_edit" || name == "gpt2" {
+    if name == "r50k_base" || name == "p50k_base" || name == "p50k_edit" {
         return .R50k
-    }
-    if name == "qwen2" || name == "qwen2.5" {
-        return .Qwen2
     }
     fail .UnknownEncoding
 }
@@ -142,16 +139,19 @@ pub fn load_tiktoken_bytes(
     build_tokenizer(kind, move pool, move entry_off, move entry_len, move entry_rank, move added)?
 }
 
-priv fn load_named_vocab(data: [u8], name: str, hf_json: bool) -> Tokenizer fails { LoadError } {
-    let kind = pretok_kind_for(name)?
-    if hf_json {
-        return load_hf_json_bytes(data, kind)?
-    }
-    load_tiktoken_bytes(data, kind, special_tokens_for(name))?
+pub fn load_tiktoken(data: [u8], encoding_name: str) -> Tokenizer fails { LoadError } {
+    let kind = pretok_kind_for(encoding_name)?
+    load_tiktoken_bytes(data, kind, special_tokens_for(encoding_name))?
 }
 
-/// Read Hugging Face ByteLevel BPE from JSON or a tiktoken rank file.
-pub fn load_vocab_file(path: str, encoding_name: str) -> Tokenizer needs { std.sys.Fs } fails { std.sys.IoError, LoadError } {
+/// Read an OpenAI `.tiktoken` rank file using a named encoding profile.
+pub fn load_tiktoken_file(path: str, encoding_name: str) -> Tokenizer needs { std.sys.Fs } fails { std.sys.IoError, LoadError } {
     let raw = std.sys.Fs.read(path)?
-    load_named_vocab(raw.view_of(), encoding_name, path.ends_with(".json"))?
+    load_tiktoken(raw.view_of(), encoding_name)?
+}
+
+/// Read a Hugging Face Byte-Level BPE `tokenizer.json` file (profile auto-detected).
+pub fn load_hf_json_file(path: str) -> Tokenizer needs { std.sys.Fs } fails { std.sys.IoError, LoadError } {
+    let raw = std.sys.Fs.read(path)?
+    load_hf_json_bytes(raw.view_of())?
 }

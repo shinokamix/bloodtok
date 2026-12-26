@@ -29,6 +29,12 @@ pub fn Encoder.encode_into(mut enc: Encoder, bytes: [u8], mut out: Vec<u32>, mod
     encode_text(enc.tok, bytes, mut enc.scratch, mut out, mode)
 }
 
+/// Encode using an external reusable `Scratch` buffer (for shared/ref-counted vocabularies).
+@inline
+pub fn Tokenizer.encode_with(tok: Tokenizer, bytes: [u8], mut scratch: Scratch, mut out: Vec<u32>, mode: EncodeMode = .Ordinary) {
+    encode_text(tok, bytes, mut scratch, mut out, mode)
+}
+
 @inline
 priv fn encode_text(tok: Tokenizer, bytes: [u8], mut scratch: Scratch, mut out: Vec<u32>, mode: EncodeMode) {
     if tok.has_ordinary_added || (mode == .WithSpecial && tok.added.len() > 0u64) {
@@ -44,19 +50,24 @@ priv fn encode_ordinary(
     mut scratch: Scratch,
     mut out: Vec<u32>,
 ) {
-    if !tok.hf {
-        std.bytes.validate_utf8(bytes) catch {
-            std.Malformed { at } => {
-                encode_invalid(tok, bytes, std.bytes.utf8_rewind_incomplete(bytes, at), mut scratch, mut out)
-                return
+    match tok.model {
+        .Rank { .. } => {
+            std.bytes.validate_utf8(bytes) catch {
+                std.Malformed { at } => {
+                    encode_invalid(tok, bytes, std.bytes.utf8_rewind_incomplete(bytes, at), mut scratch, mut out)
+                    return
+                }
+            }
+            encode_pretokens(tok, bytes, mut scratch, mut out)
+        }
+        .Pair { nfc, .. } => {
+            if nfc && nfc_needed(bytes) {
+                let normalized = normalize_nfc(bytes)
+                encode_pretokens(tok, normalized.view_of(), mut scratch, mut out)
+            } else {
+                encode_pretokens(tok, bytes, mut scratch, mut out)
             }
         }
-    }
-    if tok.nfc && nfc_needed(bytes) {
-        let normalized = normalize_nfc(bytes)
-        encode_pretokens(tok, normalized.view_of(), mut scratch, mut out)
-    } else {
-        encode_pretokens(tok, bytes, mut scratch, mut out)
     }
 }
 
