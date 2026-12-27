@@ -59,7 +59,7 @@ priv fn load_bench_vocab(vocab_path: str, enc_opt: Option<str>) -> Option<bloodt
                 std.sys.Stdio.eprintln("error: unknown tiktoken encoding: $enc_name")
                 return .None
             }
-            bloodtok.LoadError.BadFormat | bloodtok.LoadError.InvalidBase64 | bloodtok.LoadError.InvalidRank => {
+            bloodtok.LoadError.BadFormat | bloodtok.LoadError.InvalidBase64 | bloodtok.LoadError.InvalidRank | bloodtok.LoadError.ChecksumMismatch => {
                 std.sys.Stdio.eprintln("error: failed to parse tiktoken file: $vocab_path")
                 return .None
             }
@@ -69,7 +69,7 @@ priv fn load_bench_vocab(vocab_path: str, enc_opt: Option<str>) -> Option<bloodt
                 std.sys.Stdio.eprintln("error: failed to read vocab file: $vocab_path")
                 return .None
             }
-            bloodtok.LoadError.BadFormat | bloodtok.LoadError.InvalidBase64 | bloodtok.LoadError.InvalidRank | bloodtok.LoadError.UnknownEncoding => {
+            bloodtok.LoadError.BadFormat | bloodtok.LoadError.InvalidBase64 | bloodtok.LoadError.InvalidRank | bloodtok.LoadError.UnknownEncoding | bloodtok.LoadError.ChecksumMismatch => {
                 std.sys.Stdio.eprintln("error: failed to parse Hugging Face tokenizer.json: $vocab_path")
                 return .None
             }

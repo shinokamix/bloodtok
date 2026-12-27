@@ -30,3 +30,69 @@ pub fn Tokenizer.decode(tok: Tokenizer, tokens: [u32]) -> str fails { UnknownTok
     let b: std.bytes.Bytes = tok.decode_bytes(tokens)?
     b.to_str()?
 }
+
+/// Decode contiguous token slices (`tokens[offsets[i]..offsets[i+1]]`) in parallel into
+/// a flat byte buffer and cumulative `out_offsets` (`len == n_docs + 1`).
+/// Caller must supply monotonic `offsets` starting at `0` with `offsets[last] <= tokens.len`.
+pub fn Tokenizer.decode_batch_slices(
+    tok: Tokenizer,
+    tokens: [u32],
+    offsets: [u64],
+    mut out_bytes: std.bytes.Bytes,
+    mut out_offsets: Vec<u64>,
+    num_threads: u64 = 0u64,
+) needs { std.tasks.Tasks } fails { UnknownToken } {
+    out_bytes.clear()
+    out_offsets.clear()
+    if offsets.len <= 1u64 {
+        out_offsets.push(0u64)
+        return
+    }
+    let n: u64 = offsets.len - 1u64
+    let (chunk_size, actual_chunks, concurrency) = batch_plan(n, num_threads)
+    if concurrency <= 1u64 {
+        out_offsets.reserve(n + 1u64)
+        out_offsets.push(0u64)
+        for i in 0u64..n {
+            tok.decode_bytes_into(tokens[offsets[i]..offsets[i + 1u64]], mut out_bytes)?
+            out_offsets.push(out_bytes.view_of().len)
+        }
+        return
+    }
+    let chunks_res = std.tasks.all_n<(std.bytes.Bytes, Vec<u64>), UnknownToken>(actual_chunks, concurrency) { chunk_idx =>
+        let first = chunk_idx * chunk_size
+        let last = if first + chunk_size < n { first + chunk_size } else { n }
+        let chunk_toks = offsets[last] - offsets[first]
+        let local_bytes = std.bytes.Bytes.with_capacity(chunk_toks * 4u64)
+        let local_lens = Vec.with_capacity<u64>(last - first)
+        for i in first..last {
+            let before = local_bytes.view_of().len
+            let res: Result<(), UnknownToken> = try tok.decode_bytes_into(tokens[offsets[i]..offsets[i + 1u64]], mut local_bytes)
+            match res {
+                .Err(err) => return .Err(err),
+                .Ok(_) => local_lens.push(local_bytes.view_of().len - before),
+            }
+        }
+        .Ok((move local_bytes, move local_lens))
+    }
+    let chunks = match move chunks_res {
+        .Ok(c) => move c,
+        .Err(err) => fail err,
+    }
+    let total_bytes = 0u64
+    for chunk in chunks {
+        total_bytes += chunk.0.view_of().len
+    }
+    out_bytes.reserve(total_bytes)
+    out_offsets.reserve(n + 1u64)
+    out_offsets.push(0u64)
+    for chunk in move chunks {
+        let (local_bytes, local_lens) = move chunk
+        let acc = out_bytes.view_of().len
+        out_bytes.push_bytes(local_bytes.view_of())
+        for count in local_lens {
+            acc += count
+            out_offsets.push(acc)
+        }
+    }
+}

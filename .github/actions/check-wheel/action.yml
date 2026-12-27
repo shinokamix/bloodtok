@@ -24,4 +24,13 @@ runs:
             raise AssertionError("closed encoder accepted input")
         with bloodtok.from_tiktoken_file("tests/mini.tiktoken", "r50k_base") as enc:
             assert enc.encode("<|endoftext|>", allowed_special="all") == [enc.eot_token]
+            assert enc.count("<|endoftext|>", allowed_special="all") == 1
+            try:
+                enc.encode("<|endoftext|>")
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("disallowed special token was accepted")
+            batch = enc.encode_batch(["hello", "world", "<|endoftext|>"], allowed_special="all", num_threads=2)
+            assert enc.decode_batch(batch, num_threads=2) == ["hello", "world", "<|endoftext|>"]
         PY

@@ -10,6 +10,76 @@ pub enum LoadError {
     InvalidBase64
     InvalidRank
     UnknownEncoding
+    ChecksumMismatch
+}
+
+pub struct OfficialEncoding {
+    pub name: str
+    pub filename: str
+    pub url: str
+    pub sha256: str
+}
+
+/// Official OpenAI `.tiktoken` vocabulary metadata with pinned SHA-256 digests.
+pub fn official_encoding(name: str) -> OfficialEncoding fails { LoadError } {
+    if name == "cl100k_base" {
+        return OfficialEncoding {
+            name: "cl100k_base",
+            filename: "cl100k_base.tiktoken",
+            url: "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken",
+            sha256: "223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7",
+        }
+    }
+    if name == "o200k_base" {
+        return OfficialEncoding {
+            name: "o200k_base",
+            filename: "o200k_base.tiktoken",
+            url: "https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken",
+            sha256: "446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d",
+        }
+    }
+    if name == "r50k_base" {
+        return OfficialEncoding {
+            name: "r50k_base",
+            filename: "r50k_base.tiktoken",
+            url: "https://openaipublic.blob.core.windows.net/encodings/r50k_base.tiktoken",
+            sha256: "306cd27f03c1a714eca7108e03d66b7dc042abe8c258b44c199a7ed9838dd930",
+        }
+    }
+    if name == "p50k_base" {
+        return OfficialEncoding {
+            name: "p50k_base",
+            filename: "p50k_base.tiktoken",
+            url: "https://openaipublic.blob.core.windows.net/encodings/p50k_base.tiktoken",
+            sha256: "94b5ca7dff4d00767bc256fdd1b27e5b17361d7b8a5f968547f9f23eb70d2069",
+        }
+    }
+    if name == "p50k_edit" {
+        return OfficialEncoding {
+            name: "p50k_edit",
+            filename: "p50k_base.tiktoken",
+            url: "https://openaipublic.blob.core.windows.net/encodings/p50k_base.tiktoken",
+            sha256: "94b5ca7dff4d00767bc256fdd1b27e5b17361d7b8a5f968547f9f23eb70d2069",
+        }
+    }
+    fail .UnknownEncoding
+}
+
+/// Map an OpenAI model name to its encoding name.
+pub fn encoding_name_for_model(model: str) -> Option<str> {
+    if model.starts_with("gpt-4o") || model.starts_with("gpt-4.1") || model.starts_with("gpt-4.5") ||
+        model.starts_with("gpt-5") || model.starts_with("o1") || model.starts_with("o3") ||
+        model.starts_with("o4") {
+        return .Some("o200k_base")
+    }
+    if model.starts_with("gpt-4") || model.starts_with("gpt-3.5") ||
+        model.starts_with("text-embedding-3") || model.starts_with("text-embedding-ada") {
+        return .Some("cl100k_base")
+    }
+    if model.starts_with("gpt-2") || model.starts_with("gpt2") {
+        return .Some("r50k_base")
+    }
+    .None
 }
 
 priv fn special_token(text: str, id: u32) -> AddedToken {
@@ -136,6 +206,17 @@ pub fn load_tiktoken(data: [u8], encoding_name: str) -> Tokenizer fails { LoadEr
 /// Read an OpenAI `.tiktoken` rank file using a named encoding profile.
 pub fn load_tiktoken_file(path: str, encoding_name: str) -> Tokenizer needs { std.sys.Fs } fails { std.sys.IoError, LoadError } {
     let raw = std.sys.Fs.read(path)?
+    load_tiktoken(raw.view_of(), encoding_name)?
+}
+
+/// Read an official OpenAI `.tiktoken` rank file and verify its pinned SHA-256 digest before parsing.
+pub fn load_official_tiktoken_file(path: str, encoding_name: str) -> Tokenizer needs { std.sys.Fs } fails { std.sys.IoError, LoadError } {
+    let info = official_encoding(encoding_name)?
+    let raw = std.sys.Fs.read(path)?
+    let digest = std.enc.hex_32(std.crypto.sha256(raw.view_of()))
+    if digest != info.sha256 {
+        fail .ChecksumMismatch
+    }
     load_tiktoken(raw.view_of(), encoding_name)?
 }
 

@@ -24,6 +24,7 @@ priv struct Trie {
     matches: Vec<Vec<u64>>
     starts: std.bytes.ByteSet
     has_ordinary: bool
+    has_special: bool
 }
 
 priv fn build_trie(tokens: [AddedToken], forms: [str], normalized: bool) -> Trie {
@@ -31,9 +32,10 @@ priv fn build_trie(tokens: [AddedToken], forms: [str], normalized: bool) -> Trie
     let matches: Vec<Vec<u64>> = [[]]
     let starts: Vec<u8> = []
     let has_ordinary = false
+    let has_special = false
     for i in 0u64..tokens.len {
         if tokens[i].normalized != normalized { continue }
-        if !tokens[i].special { has_ordinary = true }
+        if tokens[i].special { has_special = true } else { has_ordinary = true }
         let bytes: [u8] = forms[i]
         starts.push(bytes[0u64])
         let node = 0u64
@@ -49,7 +51,7 @@ priv fn build_trie(tokens: [AddedToken], forms: [str], normalized: bool) -> Trie
         }
         matches[node].push(i)
     }
-    Trie { edges: move edges, matches: move matches, starts: std.bytes.ByteSet.of(starts.view_of()), has_ordinary }
+    Trie { edges: move edges, matches: move matches, starts: std.bytes.ByteSet.of(starts.view_of()), has_ordinary, has_special }
 }
 
 priv fn build_added(move tokens: Vec<AddedToken>, nfc: bool) -> AddedVocabulary fails { LoadError } {
@@ -143,4 +145,147 @@ priv fn next_added(vocab: AddedVocabulary, trie: Trie, policy: SpecialPolicy, by
         return .Some(AddedMatch { start: left, end, id: token.id })
     }
     .None
+}
+
+@derive(Copy, Eq)
+pub enum DisallowedMode {
+    None
+    AllExceptAllowed
+    Explicit
+}
+
+pub struct DisallowedSpecial {
+    pub token: str
+}
+
+/// Special-token recognition and rejection policy for checked encoding/counting.
+pub struct EncodePolicy {
+    pub mode: EncodeMode = .Ordinary
+    pub allowed: Vec<u32> = []
+    pub disallowed_mode: DisallowedMode = .None
+    pub disallowed: Vec<str> = []
+}
+
+/// Resolve special token spellings into token IDs (ignoring unknown or non-special spellings).
+pub fn Tokenizer.resolve_special_ids(tok: Tokenizer, names: [str]) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    let tokens = tok.added.tokens.view_of()
+    for name in names {
+        for t in tokens {
+            if t.special && t.text == name {
+                ids.push(t.id)
+                break
+            }
+        }
+    }
+    move ids
+}
+
+priv fn id_in_slice(ids: [u32], target: u32) -> bool {
+    for id in ids {
+        if id == target { return true }
+    }
+    false
+}
+
+priv fn find_disallowed_in_trie(tokens: [AddedToken], trie: Trie, bytes: [u8], allowed: [u32]) -> Option<(u64, u64)> {
+    if !trie.has_special || trie.edges.len() == 0u64 {
+        return .None
+    }
+    let search = 0u64
+    while trie.starts.find_first(bytes, search) is .Some(pos) {
+        search = pos + 1u64
+        let best: Option<u64> = .None
+        let node = 0u64
+        for j in pos..bytes.len {
+            let key = (node << 8u64) | bytes[j].to_u64()
+            let .Some(child) = trie.edges.lookup(key) else { break }
+            node = child
+            let min_id = MISSING
+            for i in trie.matches[node] {
+                let t = tokens[i]
+                if !t.special || id_in_slice(allowed, t.id) { continue }
+                if t.id < min_id {
+                    min_id = t.id
+                    best = .Some(i)
+                }
+            }
+        }
+        if best is .Some(i) {
+            return .Some((pos, i))
+        }
+    }
+    .None
+}
+
+/// Return the earliest (then longest) disallowed special token present in `bytes`, if any.
+/// Mirrors `pipeline.blood`: checks raw tokens, then NFC-normalized tokens on the prefix before any raw hit.
+pub fn Tokenizer.find_disallowed(tok: Tokenizer, bytes: [u8], policy: EncodePolicy) -> Option<str> {
+    let allowed = policy.allowed.view_of()
+    let disallowed = policy.disallowed.view_of()
+    match policy.disallowed_mode {
+        .None => .None,
+        .AllExceptAllowed => {
+            if policy.mode == .WithSpecial { return .None }
+            let tokens = tok.added.tokens.view_of()
+            let raw_hit = find_disallowed_in_trie(tokens, tok.added.raw, bytes, allowed)
+            if tok.added.normalized.has_special {
+                let prefix_end = match raw_hit {
+                    .Some((pos, _)) => pos,
+                    .None => bytes.len,
+                }
+                if prefix_end > 0u64 {
+                    let prefix = bytes[0u64..prefix_end]
+                    let norm_hit = if tok.nfc && nfc_needed(prefix) {
+                        let normalized = normalize_nfc(prefix)
+                        find_disallowed_in_trie(tokens, tok.added.normalized, normalized.view_of(), allowed)
+                    } else {
+                        find_disallowed_in_trie(tokens, tok.added.normalized, prefix, allowed)
+                    }
+                    if norm_hit is .Some((_, idx)) {
+                        return .Some(tokens[idx].text.clone())
+                    }
+                }
+            }
+            match raw_hit {
+                .Some((_, idx)) => .Some(tokens[idx].text.clone()),
+                .None => .None,
+            }
+        }
+        .Explicit => {
+            let best_pos = bytes.len + 1u64
+            let best_len = 0u64
+            let best_idx = 0u64
+            for i in 0u64..disallowed.len {
+                let needle: [u8] = disallowed[i]
+                if needle.len == 0u64 {
+                    if best_pos > 0u64 {
+                        best_pos = 0u64
+                        best_len = 0u64
+                        best_idx = i
+                    }
+                    continue
+                }
+                if needle.len > bytes.len { continue }
+                let limit = if best_pos <= bytes.len - needle.len {
+                    best_pos + needle.len
+                } else {
+                    bytes.len
+                }
+                let pos = std.bytes.find(bytes, 0u64, limit, needle)
+                if pos < limit {
+                    if pos < best_pos || (pos == best_pos && needle.len > best_len) {
+                        best_pos = pos
+                        best_len = needle.len
+                        best_idx = i
+                    }
+                }
+            }
+            if best_pos <= bytes.len {
+                .Some(disallowed[best_idx].clone())
+            } else {
+                .None
+            }
+        }
+    }
 }

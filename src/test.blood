@@ -547,3 +547,86 @@ test "Unicode 18 general categories" {
         assert total == 0x110000u64
     }
 }
+
+test "contract disallowed special policy, batch slices and official metadata" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert encoding_name_for_model("gpt-4o-mini") == .Some("o200k_base")
+        assert encoding_name_for_model("gpt-4-turbo") == .Some("cl100k_base")
+        assert encoding_name_for_model("gpt2") == .Some("r50k_base")
+        assert encoding_name_for_model("unknown-model") == .None
+
+        let info = official_encoding("o200k_base")?
+        assert info.filename == "o200k_base.tiktoken"
+        let official = load_official_tiktoken_file("data/vocabs/${info.filename}", "o200k_base")?
+        assert official.n_vocab() > 199999u64
+        let bad_sha = false
+        let _ = load_official_tiktoken_file("tests/mini.tiktoken", "r50k_base") catch {
+            LoadError.ChecksumMismatch => {
+                bad_sha = true
+                official
+            }
+            std.sys.IoError { .. } | LoadError.BadFormat | LoadError.InvalidBase64 | LoadError.InvalidRank | LoadError.UnknownEncoding => {
+                official
+            }
+        }
+        assert bad_sha
+
+        let tok = load_tiktoken_file("tests/mini.tiktoken", "r50k_base")?
+        let scratch = Scratch.new()
+        let out: Vec<u32> = []
+        let strict = EncodePolicy { disallowed_mode: .AllExceptAllowed }
+        let rejected: Result<(), DisallowedSpecial> = try tok.encode_checked_with(
+            "a<|endoftext|>b", mut scratch, mut out, strict,
+        )
+        assert rejected is .Err(DisallowedSpecial { token }) && token == "<|endoftext|>"
+
+        let allowed = tok.resolve_special_ids(["<|endoftext|>"])
+        assert allowed.len() == 1u64 && allowed[0u64] == 50256u32
+        let allow_eot = EncodePolicy { allowed: move allowed, disallowed_mode: .AllExceptAllowed }
+        out.clear()
+        tok.encode_checked_with("a<|endoftext|>b", mut scratch, mut out, allow_eot)?
+        assert tok.count_checked_with("a<|endoftext|>b", mut scratch, allow_eot)? == out.len()
+
+        let explicit_pol = EncodePolicy { mode: .WithSpecial, disallowed_mode: .Explicit, disallowed: ["FORBIDDEN"] }
+        let explicit_rej: Result<u64, DisallowedSpecial> = try tok.count_checked_with(
+            "hello FORBIDDEN world", mut scratch, explicit_pol,
+        )
+        assert explicit_rej is .Err(DisallowedSpecial { token }) && token == "FORBIDDEN"
+
+        // Explicit disallowed needles longer than the input must not underflow after an earlier hit.
+        let longer_pol = EncodePolicy { disallowed_mode: .Explicit, disallowed: ["a", "xyz"] }
+        assert tok.find_disallowed("ab", longer_pol) == .Some("a")
+        let empty_pol = EncodePolicy { disallowed_mode: .Explicit, disallowed: ["", "abc"] }
+        assert tok.find_disallowed("", empty_pol) == .Some("")
+
+        let batch_data: [u8] = "aabaa<|endoftext|>baab"
+        let in_offsets: [u64; 4] = [0u64, 5u64, 18u64, 22u64]
+        let flat_ids: Vec<u32> = []
+        let out_offsets: Vec<u64> = []
+        let with_sp = EncodePolicy { mode: .WithSpecial }
+        tok.encode_batch_slices(batch_data, in_offsets, mut scratch, mut flat_ids, mut out_offsets, with_sp, 2u64)?
+        assert out_offsets.len() == 4u64
+        let dec_bytes = std.bytes.Bytes.new()
+        let dec_offsets: Vec<u64> = []
+        tok.decode_batch_slices(flat_ids.view_of(), out_offsets.view_of(), mut dec_bytes, mut dec_offsets, 2u64)?
+        assert dec_offsets.len() == 4u64
+        assert std.bytes.eq(dec_bytes.view_of(), batch_data)
+
+        // Huge num_threads must clamp safely without overflow.
+        tok.encode_batch_slices(batch_data, in_offsets, mut scratch, mut flat_ids, mut out_offsets, with_sp, std.u64.MAX)?
+        tok.decode_batch_slices(flat_ids.view_of(), out_offsets.view_of(), mut dec_bytes, mut dec_offsets, std.u64.MAX)?
+        assert std.bytes.eq(dec_bytes.view_of(), batch_data)
+
+        // Disallowed check handles NFC-normalized special tokens on NFD input and earliest match order.
+        let hf_src = std.sys.Fs.read_text("tests/mini.json")?
+        let nfc_src = hf_src.replace(
+            r#""added_tokens": ["#,
+            r#""normalizer":{"type":"NFC"},"added_tokens":[{"content":"Xe\u0301","id":262,"special":true,"normalized":true},"#,
+        )
+        let nfc_tok = load_hf_json_bytes(nfc_src)?
+        assert nfc_tok.find_disallowed("Xe\u{0301}", strict) == .Some("Xe\u{0301}")
+        assert nfc_tok.find_disallowed("Xé", strict) == .Some("Xe\u{0301}")
+        assert nfc_tok.find_disallowed("Xe\u{0301} <|endoftext|>", strict) == .Some("Xe\u{0301}")
+        assert nfc_tok.find_disallowed("<|endoftext|> Xe\u{0301}", strict) == .Some("<|endoftext|>")
+    }
+}

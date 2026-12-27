@@ -59,7 +59,7 @@ qwen = bloodtok.from_hf_json("qwen25_tokenizer.json")
 ids = qwen.encode_ordinary("Привет, мир!")
 ```
 
-`Encoding` is thread-safe: all threads share one immutable Blood vocabulary while keeping lock-free per-thread encoders.
+`Encoding` is thread-safe: all threads share one immutable Blood vocabulary while borrowing pooled reusable Blood encoders.
 
 ### Blood
 

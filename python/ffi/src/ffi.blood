@@ -2,12 +2,13 @@
 ///
 /// Split into immutable shared `Vocab` handles and per-thread `Encoder` handles.
 /// Status codes:
-///    0 = OK
-///   -1 = INVALID_HANDLE    -6 = BAD_FORMAT
-///   -2 = BUFFER_TOO_SMALL  -7 = INVALID_BASE64
-///   -3 = INVALID_ARG       -8 = INVALID_RANK
-///   -4 = UNKNOWN_TOKEN     -9 = UNKNOWN_ENCODING
-///   -5 = BUSY             -10 = ALLOC_FAILED
+///    0 = OK                 -7 = INVALID_BASE64
+///   -1 = INVALID_HANDLE     -8 = INVALID_RANK
+///   -2 = BUFFER_TOO_SMALL   -9 = UNKNOWN_ENCODING
+///   -3 = INVALID_ARG       -10 = ALLOC_FAILED
+///   -4 = UNKNOWN_TOKEN     -11 = CHECKSUM_MISMATCH
+///   -5 = BUSY              -12 = IO_ERROR
+///   -6 = BAD_FORMAT        -13 = DISALLOWED_SPECIAL
 namespace bloodtok_ffi
 
 priv const STATUS_OK: i32 = 0i32
@@ -21,6 +22,9 @@ priv const STATUS_INVALID_BASE64: i32 = -7i32
 priv const STATUS_INVALID_RANK: i32 = -8i32
 priv const STATUS_UNKNOWN_ENCODING: i32 = -9i32
 priv const STATUS_ALLOC_FAILED: i32 = -10i32
+priv const STATUS_CHECKSUM_MISMATCH: i32 = -11i32
+priv const STATUS_IO_ERROR: i32 = -12i32
+priv const STATUS_DISALLOWED_SPECIAL: i32 = -13i32
 
 priv linear struct VocabHandle {
     tok: std.sync.Shared<bloodtok.Tokenizer>
@@ -31,6 +35,7 @@ priv linear struct EncoderHandle {
     scratch: bloodtok.Scratch
     out_ids: Vec<u32>
     out_bytes: std.bytes.Bytes
+    out_offsets: Vec<u64>
 }
 
 priv fn load_error_status(err: bloodtok.LoadError) -> i32 {
@@ -39,6 +44,7 @@ priv fn load_error_status(err: bloodtok.LoadError) -> i32 {
         .InvalidBase64 => STATUS_INVALID_BASE64,
         .InvalidRank => STATUS_INVALID_RANK,
         .UnknownEncoding => STATUS_UNKNOWN_ENCODING,
+        .ChecksumMismatch => STATUS_CHECKSUM_MISMATCH,
     }
 }
 
@@ -55,7 +61,7 @@ priv fn lease_vocab(vocab: u64) -> std.hot.BoxClaim<(std.hot.BoxLease<VocabHandl
 
 priv fn with_encoder(
     enc: u64,
-    f: |bloodtok.Tokenizer, mut bloodtok.Scratch, mut Vec<u32>, mut std.bytes.Bytes| -> i32 from { f },
+    f: |bloodtok.Tokenizer, mut bloodtok.Scratch, mut Vec<u32>, mut std.bytes.Bytes, mut Vec<u64>| -> i32 from { f },
 ) -> i32 {
     if enc == 0u64 {
         return STATUS_INVALID_HANDLE
@@ -63,15 +69,16 @@ priv fn with_encoder(
     let key = std.hot.box_key<EncoderHandle>()
     match std.hot.try_box_lease<EncoderHandle>(enc, key) {
         .Claimed { value: (lease, e) } => {
-            let EncoderHandle { tok, scratch, out_ids, out_bytes } = move e
+            let EncoderHandle { tok, scratch, out_ids, out_bytes, out_offsets } = move e
             let status = std.sync.Shared.with<bloodtok.Tokenizer, i32>(tok) { t =>
-                f(t, mut scratch, mut out_ids, mut out_bytes)
+                f(t, mut scratch, mut out_ids, mut out_bytes, mut out_offsets)
             }
             std.hot.box_restore<EncoderHandle>(move lease, EncoderHandle {
                 tok: move tok
                 scratch: move scratch
                 out_ids: move out_ids
                 out_bytes: move out_bytes
+                out_offsets: move out_offsets
             })
             status
         }
@@ -91,23 +98,168 @@ priv fn copy_slice<T: std.Copy>(src: [T], mut dst: [T], mut out_len: [u64]) -> i
     STATUS_OK
 }
 
-/// Format 0 = tiktoken (requires UTF-8 `encoding`), format 1 = Hugging Face JSON (`encoding` ignored).
-@export("bloodtok_vocab_load")
-pub fn bloodtok_vocab_load(data: [u8], encoding: [u8], format: u32, mut out_handle: [u64]) -> i32 {
-    if out_handle.len < 1u64 || format > 1u32 {
+priv fn valid_offsets(offsets: [u64], data_len: u64) -> bool {
+    if offsets.len == 0u64 || offsets[0u64] != 0u64 {
+        return false
+    }
+    for i in 1u64..offsets.len {
+        if offsets[i] < offsets[i - 1u64] {
+            return false
+        }
+    }
+    offsets[offsets.len - 1u64] <= data_len
+}
+
+priv fn unpack_strings(data: [u8], offsets: [u64]) -> Option<Vec<str>> {
+    if offsets.len == 0u64 {
+        return .Some([])
+    }
+    if !valid_offsets(offsets, data.len) {
+        return .None
+    }
+    if offsets.len == 1u64 {
+        return .Some([])
+    }
+    let n = offsets.len - 1u64
+    let items = Vec.with_capacity<str>(n)
+    for i in 0u64..n {
+        let s = std.text.from_utf8_slice(data[offsets[i]..offsets[i + 1u64]]) catch {
+            std.Malformed { .. } => return .None
+        }
+        items.push(move s)
+    }
+    .Some(move items)
+}
+
+priv fn decode_disallowed_mode(raw: u32) -> Option<bloodtok.DisallowedMode> {
+    if raw == 0u32 { return .Some(.None) }
+    if raw == 1u32 { return .Some(.AllExceptAllowed) }
+    if raw == 2u32 { return .Some(.Explicit) }
+    .None
+}
+
+priv struct RawPolicy {
+    mode: bloodtok.EncodeMode
+    allowed_names: Vec<str>
+    disallowed_mode: bloodtok.DisallowedMode
+    disallowed_names: Vec<str>
+}
+
+priv fn parse_raw_policy(
+    allowed_mode: u32,
+    allowed_data: [u8],
+    allowed_offsets: [u64],
+    disallowed_mode: u32,
+    disallowed_data: [u8],
+    disallowed_offsets: [u64],
+) -> Option<RawPolicy> {
+    if allowed_mode > 1u32 { return .None }
+    let .Some(dis_mode) = decode_disallowed_mode(disallowed_mode) else { return .None }
+    let .Some(allowed_names) = unpack_strings(allowed_data, allowed_offsets) else { return .None }
+    let .Some(disallowed_names) = unpack_strings(disallowed_data, disallowed_offsets) else { return .None }
+    .Some(RawPolicy {
+        mode: if allowed_mode == 1u32 { .WithSpecial } else { .Ordinary },
+        allowed_names: move allowed_names,
+        disallowed_mode: dis_mode,
+        disallowed_names: move disallowed_names,
+    })
+}
+
+priv fn resolve_policy(tok: bloodtok.Tokenizer, raw: RawPolicy) -> bloodtok.EncodePolicy {
+    let allowed: Vec<u32> = if raw.mode == .Ordinary && raw.allowed_names.len() > 0u64 {
+        tok.resolve_special_ids(raw.allowed_names.view_of())
+    } else {
+        []
+    }
+    bloodtok.EncodePolicy {
+        mode: raw.mode,
+        allowed: move allowed,
+        disallowed_mode: raw.disallowed_mode,
+        disallowed: raw.disallowed_names.clone(),
+    }
+}
+
+priv fn record_disallowed(err: bloodtok.DisallowedSpecial, mut out_bytes: std.bytes.Bytes, mut out_len: [u64]) -> i32 {
+    out_bytes.clear()
+    out_bytes.push_str(err.token)
+    out_len[0u64] = out_bytes.view_of().len
+    STATUS_DISALLOWED_SPECIAL
+}
+
+@export("bloodtok_encoding_for_model")
+pub fn bloodtok_encoding_for_model(model: [u8], mut dst: [u8], mut out_len: [u64]) -> i32 {
+    if out_len.len < 1u64 {
+        return STATUS_INVALID_ARG
+    }
+    out_len[0u64] = 0u64
+    let name = std.text.from_utf8_slice(model) catch {
+        std.Malformed { .. } => return STATUS_UNKNOWN_ENCODING
+    }
+    let .Some(enc) = bloodtok.encoding_name_for_model(name) else {
+        return STATUS_UNKNOWN_ENCODING
+    }
+    let raw: [u8] = enc
+    copy_slice<u8>(raw, mut dst, mut out_len)
+}
+
+@export("bloodtok_official_encoding_info")
+pub fn bloodtok_official_encoding_info(
+    encoding: [u8],
+    mut dst_url: [u8],
+    mut out_url_len: [u64],
+    mut dst_file: [u8],
+    mut out_file_len: [u64],
+) -> i32 {
+    if out_url_len.len < 1u64 || out_file_len.len < 1u64 {
+        return STATUS_INVALID_ARG
+    }
+    out_url_len[0u64] = 0u64
+    out_file_len[0u64] = 0u64
+    let name = std.text.from_utf8_slice(encoding) catch {
+        std.Malformed { .. } => return STATUS_UNKNOWN_ENCODING
+    }
+    let info = bloodtok.official_encoding(name) catch {
+        err => return load_error_status(err)
+    }
+    let url_raw: [u8] = info.url
+    let file_raw: [u8] = info.filename
+    let st_url = copy_slice<u8>(url_raw, mut dst_url, mut out_url_len)
+    let st_file = copy_slice<u8>(file_raw, mut dst_file, mut out_file_len)
+    if st_url != STATUS_OK { return st_url }
+    st_file
+}
+
+/// Format 0 = tiktoken file, format 1 = Hugging Face JSON file, format 2 = official verified tiktoken file.
+@export("bloodtok_vocab_load_file")
+pub fn bloodtok_vocab_load_file(path: [u8], encoding: [u8], format: u32, mut out_handle: [u64]) -> i32 {
+    if out_handle.len < 1u64 || format > 2u32 {
         return STATUS_INVALID_ARG
     }
     out_handle[0u64] = 0u64
-    let tok: bloodtok.Tokenizer = if format == 1u32 {
-        bloodtok.load_hf_json_bytes(data) catch {
-            err => return load_error_status(err)
-        }
-    } else {
-        let name = std.text.from_utf8_slice(encoding) catch {
-            std.Malformed { .. } => return STATUS_UNKNOWN_ENCODING
-        }
-        bloodtok.load_tiktoken(data, name) catch {
-            err => return load_error_status(err)
+    let path_str = std.text.from_utf8_slice(path) catch {
+        std.Malformed { .. } => return STATUS_INVALID_ARG
+    }
+    let tok: bloodtok.Tokenizer = provide { std.sys.SystemFs } {
+        if format == 1u32 {
+            bloodtok.load_hf_json_file(path_str) catch {
+                std.sys.IoError { .. } => return STATUS_IO_ERROR,
+                err => return load_error_status(err),
+            }
+        } else {
+            let name = std.text.from_utf8_slice(encoding) catch {
+                std.Malformed { .. } => return STATUS_UNKNOWN_ENCODING
+            }
+            if format == 2u32 {
+                bloodtok.load_official_tiktoken_file(path_str, name) catch {
+                    std.sys.IoError { .. } => return STATUS_IO_ERROR,
+                    err => return load_error_status(err),
+                }
+            } else {
+                bloodtok.load_tiktoken_file(path_str, name) catch {
+                    std.sys.IoError { .. } => return STATUS_IO_ERROR,
+                    err => return load_error_status(err),
+                }
+            }
         }
     }
     let shared = std.sync.Shared.new<bloodtok.Tokenizer>(move tok)
@@ -232,6 +384,7 @@ pub fn bloodtok_encoder_new(vocab: u64, mut out_handle: [u64]) -> i32 {
                 scratch: bloodtok.Scratch.new(true)
                 out_ids: Vec.with_capacity<u32>(4096u64)
                 out_bytes: std.bytes.Bytes.new()
+                out_offsets: []
             }
             match std.hot.try_box_new_shared<EncoderHandle>(move enc) {
                 .Ok(handle) => {
@@ -270,23 +423,87 @@ pub fn bloodtok_encoder_free(enc: u64) -> i32 {
 
 @export("bloodtok_encoder_clear_cache")
 pub fn bloodtok_encoder_clear_cache(enc: u64) -> i32 {
-    with_encoder(enc) { _, mut scratch, _, _ =>
+    with_encoder(enc) { _, mut scratch, _, _, _ =>
         scratch.clear_cache()
         STATUS_OK
     }
 }
 
-@export("bloodtok_encoder_encode_into")
-pub fn bloodtok_encoder_encode_into(enc: u64, text: [u8], mode: u32, allowed: [u32], mut dst: [u32], mut out_len: [u64]) -> i32 {
-    if out_len.len < 1u64 || mode > 1u32 {
+@export("bloodtok_encoder_encode")
+pub fn bloodtok_encoder_encode(
+    enc: u64,
+    text: [u8],
+    allowed_mode: u32,
+    allowed_data: [u8],
+    allowed_offsets: [u64],
+    disallowed_mode: u32,
+    disallowed_data: [u8],
+    disallowed_offsets: [u64],
+    mut dst: [u32],
+    mut out_len: [u64],
+) -> i32 {
+    if out_len.len < 1u64 { return STATUS_INVALID_ARG }
+    let .Some(raw) = parse_raw_policy(
+        allowed_mode, allowed_data, allowed_offsets, disallowed_mode, disallowed_data, disallowed_offsets,
+    ) else {
         return STATUS_INVALID_ARG
     }
     out_len[0u64] = 0u64
-    let policy: bloodtok.EncodeMode = if mode == 1u32 { .WithSpecial } else { .Ordinary }
-    with_encoder(enc) { tok, mut scratch, mut out_ids, _ =>
+    with_encoder(enc) { tok, mut scratch, mut out_ids, mut out_bytes, _ =>
+        let policy = resolve_policy(tok, raw)
         out_ids.clear()
-        tok.encode_with(text, mut scratch, mut out_ids, policy, allowed)
-        copy_slice<u32>(out_ids.view_of(), mut dst, mut out_len)
+        let res: Result<(), bloodtok.DisallowedSpecial> = try tok.encode_checked_with(text, mut scratch, mut out_ids, policy)
+        match move res {
+            .Err(err) => record_disallowed(err, mut out_bytes, mut out_len),
+            .Ok(_) => copy_slice<u32>(out_ids.view_of(), mut dst, mut out_len),
+        }
+    }
+}
+
+@export("bloodtok_encoder_encode_batch")
+pub fn bloodtok_encoder_encode_batch(
+    enc: u64,
+    data: [u8],
+    offsets: [u64],
+    allowed_mode: u32,
+    allowed_data: [u8],
+    allowed_offsets: [u64],
+    disallowed_mode: u32,
+    disallowed_data: [u8],
+    disallowed_offsets: [u64],
+    num_threads: u64,
+    mut dst_ids: [u32],
+    mut out_ids_len: [u64],
+    mut dst_offsets: [u64],
+) -> i32 {
+    if out_ids_len.len < 1u64 || !valid_offsets(offsets, data.len) || dst_offsets.len < offsets.len {
+        return STATUS_INVALID_ARG
+    }
+    let .Some(raw) = parse_raw_policy(
+        allowed_mode, allowed_data, allowed_offsets, disallowed_mode, disallowed_data, disallowed_offsets,
+    ) else {
+        return STATUS_INVALID_ARG
+    }
+    out_ids_len[0u64] = 0u64
+    provide { std.tasks.PoolTasks } {
+        with_encoder(enc) { tok, mut scratch, mut out_ids, mut out_bytes, mut out_offsets =>
+            let policy = resolve_policy(tok, raw)
+            let res: Result<(), bloodtok.DisallowedSpecial> = try tok.encode_batch_slices(
+                data, offsets, mut scratch, mut out_ids, mut out_offsets, policy, num_threads,
+            )
+            match move res {
+                .Err(err) => {
+                    out_ids.clear()
+                    record_disallowed(err, mut out_bytes, mut out_ids_len)
+                }
+                .Ok(_) => {
+                    for i in 0u64..out_offsets.len() {
+                        dst_offsets[i] = out_offsets[i]
+                    }
+                    copy_slice<u32>(out_ids.view_of(), mut dst_ids, mut out_ids_len)
+                }
+            }
+        }
     }
 }
 
@@ -296,20 +513,40 @@ pub fn bloodtok_encoder_copy_last_tokens(enc: u64, mut dst: [u32], mut out_len: 
         return STATUS_INVALID_ARG
     }
     out_len[0u64] = 0u64
-    with_encoder(enc) { _, _, out_ids, _ =>
+    with_encoder(enc) { _, _, out_ids, _, _ =>
         copy_slice<u32>(out_ids.view_of(), mut dst, mut out_len)
     }
 }
 
 @export("bloodtok_encoder_count")
-pub fn bloodtok_encoder_count(enc: u64, text: [u8], mut out_len: [u64]) -> i32 {
-    if out_len.len < 1u64 {
+pub fn bloodtok_encoder_count(
+    enc: u64,
+    text: [u8],
+    allowed_mode: u32,
+    allowed_data: [u8],
+    allowed_offsets: [u64],
+    disallowed_mode: u32,
+    disallowed_data: [u8],
+    disallowed_offsets: [u64],
+    mut out_len: [u64],
+) -> i32 {
+    if out_len.len < 1u64 { return STATUS_INVALID_ARG }
+    let .Some(raw) = parse_raw_policy(
+        allowed_mode, allowed_data, allowed_offsets, disallowed_mode, disallowed_data, disallowed_offsets,
+    ) else {
         return STATUS_INVALID_ARG
     }
     out_len[0u64] = 0u64
-    with_encoder(enc) { tok, mut scratch, _, _ =>
-        out_len[0u64] = tok.count_with(text, mut scratch)
-        STATUS_OK
+    with_encoder(enc) { tok, mut scratch, _, mut out_bytes, _ =>
+        let policy = resolve_policy(tok, raw)
+        let res: Result<u64, bloodtok.DisallowedSpecial> = try tok.count_checked_with(text, mut scratch, policy)
+        match move res {
+            .Err(err) => record_disallowed(err, mut out_bytes, mut out_len),
+            .Ok(count) => {
+                out_len[0u64] = count
+                STATUS_OK
+            }
+        }
     }
 }
 
@@ -319,7 +556,7 @@ pub fn bloodtok_encoder_decode(enc: u64, tokens: [u32], mut dst: [u8], mut out_l
         return STATUS_INVALID_ARG
     }
     out_len[0u64] = 0u64
-    with_encoder(enc) { tok, _, _, mut out_bytes =>
+    with_encoder(enc) { tok, _, _, mut out_bytes, _ =>
         out_bytes.clear()
         let res: Result<(), bloodtok.UnknownToken> = try tok.decode_bytes_into(tokens, mut out_bytes)
         match res {
@@ -333,13 +570,47 @@ pub fn bloodtok_encoder_decode(enc: u64, tokens: [u32], mut dst: [u8], mut out_l
     }
 }
 
+@export("bloodtok_encoder_decode_batch")
+pub fn bloodtok_encoder_decode_batch(
+    enc: u64,
+    tokens: [u32],
+    offsets: [u64],
+    num_threads: u64,
+    mut dst_bytes: [u8],
+    mut out_bytes_len: [u64],
+    mut dst_offsets: [u64],
+) -> i32 {
+    if out_bytes_len.len < 1u64 || !valid_offsets(offsets, tokens.len) || dst_offsets.len < offsets.len {
+        return STATUS_INVALID_ARG
+    }
+    out_bytes_len[0u64] = 0u64
+    provide { std.tasks.PoolTasks } {
+        with_encoder(enc) { tok, _, _, mut out_bytes, mut out_offsets =>
+            let res: Result<(), bloodtok.UnknownToken> = try tok.decode_batch_slices(tokens, offsets, mut out_bytes, mut out_offsets, num_threads)
+            match res {
+                .Err(bloodtok.UnknownToken { id }) => {
+                    out_bytes.clear()
+                    out_bytes_len[0u64] = id.to_u64()
+                    STATUS_UNKNOWN_TOKEN
+                }
+                .Ok(_) => {
+                    for i in 0u64..out_offsets.len() {
+                        dst_offsets[i] = out_offsets[i]
+                    }
+                    copy_slice<u8>(out_bytes.view_of(), mut dst_bytes, mut out_bytes_len)
+                }
+            }
+        }
+    }
+}
+
 @export("bloodtok_encoder_copy_last_bytes")
 pub fn bloodtok_encoder_copy_last_bytes(enc: u64, mut dst: [u8], mut out_len: [u64]) -> i32 {
     if out_len.len < 1u64 {
         return STATUS_INVALID_ARG
     }
     out_len[0u64] = 0u64
-    with_encoder(enc) { _, _, _, out_bytes =>
+    with_encoder(enc) { _, _, _, out_bytes, _ =>
         copy_slice<u8>(out_bytes.view_of(), mut dst, mut out_len)
     }
 }

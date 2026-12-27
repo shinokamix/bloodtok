@@ -16,7 +16,8 @@ Keep the reference tests for tiktoken and Hugging Face. They check tokenization 
 
 ## Language boundaries & testing
 
-- Keep the core library, native benchmarks, and tests in Blood. Keep the Python binding package under `python/` and external-baseline benchmark harnesses under `bench/`.
+- Keep the core library (`src/`) strictly zero-dependency (Blood `std` only), native benchmarks, and tests in Blood. Keep the Python binding package under `python/` and external-baseline benchmark harnesses under `bench/`.
+- Keep all core logic in Blood (tokenization, special-token allow/disallow checks, parallel batch encoding/decoding, model-to-encoding resolution, official vocab metadata/SHA-256 verification, and file loading). Keep `python/bloodtok/` as a minimal `ctypes` wrapper: library discovery, Python↔C type marshaling, exception mapping, lifecycle management, and HTTPS file download (`urllib.request`) only because Blood `std` has no built-in TLS/HTTPS client. Do not duplicate regexes, special-token scanning, thread pools, model tables, or SHA-256 verification in Python.
 - Prefer differential reference testing against tiktoken and Hugging Face (`tests/` verified by `bench/rust/src/bin/reference.rs`) and official Unicode conformance suites (`NormalizationTest.txt`, `DerivedGeneralCategory.txt`) through `src/test.blood`.
 - Do not add permanent unit tests for private implementation details; use temporary diagnostic tests when investigating failures and add regression inputs to the reference fixtures when new discrepancies are discovered.
 - Keep dedicated tests only for guarantees that reference implementations cannot verify (memory budgets, malformed vocabularies, unknown token IDs, interface contracts).

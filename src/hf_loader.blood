@@ -67,7 +67,7 @@ pub fn load_hf_json_bytes(data: [u8]) -> Tokenizer fails { LoadError } {
     parse_hf(data) catch {
         std.json.Bad { .. } => fail .BadFormat,
         LoadError.InvalidRank => fail .InvalidRank,
-        LoadError.BadFormat | LoadError.InvalidBase64 | LoadError.UnknownEncoding => fail .BadFormat,
+        LoadError.BadFormat | LoadError.InvalidBase64 | LoadError.UnknownEncoding | LoadError.ChecksumMismatch => fail .BadFormat,
     }
 }
 

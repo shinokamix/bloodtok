@@ -54,6 +54,20 @@ pub fn Tokenizer.encode_with(tok: Tokenizer, bytes: [u8], mut scratch: Scratch, 
     out = move output.ids
 }
 
+/// Encode `bytes`, failing with `DisallowedSpecial` if any disallowed special token occurs.
+pub fn Tokenizer.encode_checked_with(
+    tok: Tokenizer,
+    bytes: [u8],
+    mut scratch: Scratch,
+    mut out: Vec<u32>,
+    policy: EncodePolicy,
+) fails { DisallowedSpecial } {
+    if tok.find_disallowed(bytes, policy) is .Some(token) {
+        fail DisallowedSpecial { token: move token }
+    }
+    tok.encode_with(bytes, mut scratch, mut out, policy.mode, policy.allowed.view_of())
+}
+
 pub fn Tokenizer.encode(tok: Tokenizer, bytes: [u8], mode: EncodeMode = .Ordinary) -> Vec<u32> {
     let encoder = tok.encoder(bytes.len >= MIN_CACHE_BYTES)
     let out = Vec.with_capacity<u32>((bytes.len >> 2u64) + 16u64)
@@ -66,30 +80,138 @@ pub fn Tokenizer.count(tok: Tokenizer, bytes: [u8], mode: EncodeMode = .Ordinary
     tok.count_with(bytes, mut scratch, mode)
 }
 
-pub fn Tokenizer.count_with(tok: Tokenizer, bytes: [u8], mut scratch: Scratch, mode: EncodeMode = .Ordinary) -> u64 {
+pub fn Tokenizer.count_with(tok: Tokenizer, bytes: [u8], mut scratch: Scratch, mode: EncodeMode = .Ordinary, allowed: [u32] = []) -> u64 {
     let out = TokenOutput { ids: [], count_only: true, total: 0u64 }
-    encode_text(tok, bytes, mut scratch, mut out, mode, [])
+    encode_text(tok, bytes, mut scratch, mut out, mode, allowed)
     out.total + out.ids.len()
+}
+
+pub fn Tokenizer.count_checked_with(
+    tok: Tokenizer,
+    bytes: [u8],
+    mut scratch: Scratch,
+    policy: EncodePolicy,
+) -> u64 fails { DisallowedSpecial } {
+    if tok.find_disallowed(bytes, policy) is .Some(token) {
+        fail DisallowedSpecial { token: move token }
+    }
+    tok.count_with(bytes, mut scratch, policy.mode, policy.allowed.view_of())
+}
+
+/// Overflow-free `(chunk_size, actual_chunks, concurrency)` plan shared by parallel batch operations.
+priv fn batch_plan(n: u64, num_threads: u64) -> (u64, u64, u64) needs { std.tasks.Tasks } {
+    let max_w: u64 = std.tasks.Tasks.width()
+    let workers: u64 = if num_threads > 0u64 && num_threads < max_w { num_threads } else { max_w }
+    if workers > n { workers = n }
+    if workers <= 1u64 || n <= 1u64 {
+        return (n, 1u64, 1u64)
+    }
+    let num_chunks = if workers >= (n + 1u64) / 2u64 { n } else { workers * 2u64 }
+    let chunk_size = (n + num_chunks - 1u64) / num_chunks
+    let actual_chunks = (n + chunk_size - 1u64) / chunk_size
+    let concurrency = if workers > actual_chunks { actual_chunks } else { workers }
+    (chunk_size, actual_chunks, concurrency)
 }
 
 /// Each chunk borrows the same vocabulary and owns its encoder. Results retain input order.
 pub fn Tokenizer.encode_batch(tok: Tokenizer, docs: [str], mode: EncodeMode = .Ordinary) -> Vec<Vec<u32>> needs { std.tasks.Tasks } {
     let n: u64 = docs.len
-    let results: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n)
-    for _ in 0u64..n {
-        results.push([])
-    }
-    let chunk_size: u64 = if n > 32u64 { (n + 31u64) / 32u64 } else { 1u64 }
-    let res_mut: [Vec<u32>] = results.items.slice_mut(0u64, n)
-    std.tasks.par_for_chunks_mut(mut res_mut, chunk_size) { chunk_idx, mut chunk =>
-        let base: u64 = chunk_idx * chunk_size
-        let encoder = tok.encoder(chunk.len > 1u64 || docs[base].len() >= MIN_CACHE_BYTES)
-        for j in 0u64..chunk.len {
-            let doc_bytes: [u8] = docs[base + j]
+    if n == 0u64 { return [] }
+    let (chunk_size, actual_chunks, concurrency) = batch_plan(n, 0u64)
+    let chunks = std.tasks.for_n_bounded<Vec<Vec<u32>>>(actual_chunks, concurrency) { chunk_idx =>
+        let first = chunk_idx * chunk_size
+        let last = if first + chunk_size < n { first + chunk_size } else { n }
+        let encoder = tok.encoder((last - first) > 1u64 || docs[first].len() >= MIN_CACHE_BYTES)
+        let local: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(last - first)
+        for i in first..last {
+            let doc_bytes: [u8] = docs[i]
             let out: Vec<u32> = Vec.with_capacity<u32>((doc_bytes.len >> 2u64) + 16u64)
             encoder.encode_into(doc_bytes, mut out, mode)
-            chunk[j] = move out
+            local.push(move out)
+        }
+        move local
+    }
+    let results: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n)
+    for chunk in move chunks {
+        for row in move chunk {
+            results.push(move row)
         }
     }
     move results
+}
+
+/// Encode contiguous document slices (`data[offsets[i]..offsets[i+1]]`) in parallel into
+/// a flat token buffer and cumulative `out_offsets` (`len == n_docs + 1`).
+/// Caller must supply monotonic `offsets` starting at `0` with `offsets[last] <= data.len`.
+/// `scratch` is reused on single-threaded or single-document batches.
+pub fn Tokenizer.encode_batch_slices(
+    tok: Tokenizer,
+    data: [u8],
+    offsets: [u64],
+    mut scratch: Scratch,
+    mut out_ids: Vec<u32>,
+    mut out_offsets: Vec<u64>,
+    policy: EncodePolicy,
+    num_threads: u64 = 0u64,
+) needs { std.tasks.Tasks } fails { DisallowedSpecial } {
+    out_ids.clear()
+    out_offsets.clear()
+    if offsets.len <= 1u64 {
+        out_offsets.push(0u64)
+        return
+    }
+    let n: u64 = offsets.len - 1u64
+    let (chunk_size, actual_chunks, concurrency) = batch_plan(n, num_threads)
+    if concurrency <= 1u64 {
+        out_ids.reserve((data.len >> 2u64) + n * 4u64)
+        out_offsets.reserve(n + 1u64)
+        out_offsets.push(0u64)
+        for i in 0u64..n {
+            let doc = data[offsets[i]..offsets[i + 1u64]]
+            tok.encode_checked_with(doc, mut scratch, mut out_ids, policy)?
+            out_offsets.push(out_ids.len())
+        }
+        return
+    }
+    let chunks_res = std.tasks.all_n<(Vec<u32>, Vec<u64>), DisallowedSpecial>(actual_chunks, concurrency) { chunk_idx =>
+        let first = chunk_idx * chunk_size
+        let last = if first + chunk_size < n { first + chunk_size } else { n }
+        let chunk_bytes = offsets[last] - offsets[first]
+        let local_scratch = Scratch.new((last - first) > 1u64 || chunk_bytes >= MIN_CACHE_BYTES)
+        let local_ids = Vec.with_capacity<u32>((chunk_bytes >> 2u64) + (last - first) * 4u64)
+        let local_lens = Vec.with_capacity<u64>(last - first)
+        for i in first..last {
+            let before = local_ids.len()
+            let doc = data[offsets[i]..offsets[i + 1u64]]
+            let res: Result<(), DisallowedSpecial> = try tok.encode_checked_with(doc, mut local_scratch, mut local_ids, policy)
+            match res {
+                .Err(err) => return .Err(move err),
+                .Ok(_) => local_lens.push(local_ids.len() - before),
+            }
+        }
+        .Ok((move local_ids, move local_lens))
+    }
+    let chunks = match move chunks_res {
+        .Ok(c) => move c,
+        .Err(err) => fail move err,
+    }
+    let total_ids = 0u64
+    for chunk in chunks {
+        total_ids += chunk.0.len()
+    }
+    out_ids.reserve(total_ids)
+    out_offsets.reserve(n + 1u64)
+    out_offsets.push(0u64)
+    for chunk in move chunks {
+        let (local_ids, local_lens) = move chunk
+        let base = out_ids.len()
+        for id in local_ids {
+            out_ids.push(id)
+        }
+        let acc = base
+        for count in local_lens {
+            acc += count
+            out_offsets.push(acc)
+        }
+    }
 }
