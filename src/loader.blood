@@ -12,24 +12,28 @@ pub enum LoadError {
     UnknownEncoding
 }
 
+priv fn special_token(text: str, id: u32) -> AddedToken {
+    AddedToken { special: true, normalized: false, control: false, single_word: false, lstrip: false, rstrip: false, text: text.clone(), id }
+}
+
 priv fn special_tokens_for(name: str) -> Vec<AddedToken> {
     let s: Vec<AddedToken> = []
     if name == "cl100k_base" {
-        s.push(AddedToken { special: true, text: "<|endoftext|>", id: 100257u32 })
-        s.push(AddedToken { special: true, text: "<|fim_prefix|>", id: 100258u32 })
-        s.push(AddedToken { special: true, text: "<|fim_middle|>", id: 100259u32 })
-        s.push(AddedToken { special: true, text: "<|fim_suffix|>", id: 100260u32 })
-        s.push(AddedToken { special: true, text: "<|endofprompt|>", id: 100276u32 })
+        s.push(special_token("<|endoftext|>", 100257u32))
+        s.push(special_token("<|fim_prefix|>", 100258u32))
+        s.push(special_token("<|fim_middle|>", 100259u32))
+        s.push(special_token("<|fim_suffix|>", 100260u32))
+        s.push(special_token("<|endofprompt|>", 100276u32))
     } else if name == "o200k_base" {
-        s.push(AddedToken { special: true, text: "<|endoftext|>", id: 199999u32 })
-        s.push(AddedToken { special: true, text: "<|endofprompt|>", id: 200018u32 })
+        s.push(special_token("<|endoftext|>", 199999u32))
+        s.push(special_token("<|endofprompt|>", 200018u32))
     } else if name == "r50k_base" || name == "p50k_base" {
-        s.push(AddedToken { special: true, text: "<|endoftext|>", id: 50256u32 })
+        s.push(special_token("<|endoftext|>", 50256u32))
     } else if name == "p50k_edit" {
-        s.push(AddedToken { special: true, text: "<|endoftext|>", id: 50256u32 })
-        s.push(AddedToken { special: true, text: "<|fim_prefix|>", id: 50281u32 })
-        s.push(AddedToken { special: true, text: "<|fim_middle|>", id: 50282u32 })
-        s.push(AddedToken { special: true, text: "<|fim_suffix|>", id: 50283u32 })
+        s.push(special_token("<|endoftext|>", 50256u32))
+        s.push(special_token("<|fim_prefix|>", 50281u32))
+        s.push(special_token("<|fim_middle|>", 50282u32))
+        s.push(special_token("<|fim_suffix|>", 50283u32))
     }
     move s
 }
@@ -57,10 +61,7 @@ pub fn load_tiktoken_bytes(
     // Rough capacity estimates avoid repeated reallocations when loading 200k vocab.
     let est_entries: u64 = (n / 16u64) + 256u64
     let pool: Vec<u8> = Vec.with_capacity<u8>(n)
-    let entry_off: Vec<u32> = Vec.with_capacity<u32>(est_entries)
-    let entry_len: Vec<u16> = Vec.with_capacity<u16>(est_entries)
-    let entry_rank: Vec<u32> = Vec.with_capacity<u32>(est_entries)
-    let decode_buf: [u8; 512] = [0u8; 512]
+    let entries = Vec.with_capacity<Entry>(est_entries)
 
     let pos: u64 = 0u64
     while pos < n {
@@ -103,40 +104,28 @@ pub fn load_tiktoken_bytes(
             fail .InvalidRank
         }
 
-        // Decode base64 token into stack buffer (fast path) or Vec (if > 512B)
-        let b64_slice: [u8] = data[b64_start..b64_end]
-        if b64_slice.len == 0u64 {
-            fail .BadFormat
+        let encoded = data[b64_start..b64_end]
+        let start = pool.len()
+        let capacity = ((encoded.len + 3u64) / 4u64) * 3u64
+        if capacity == 0u64 || capacity > 65538u64 { fail .BadFormat }
+        pool.resize_u8(start + capacity, 0u8)
+        let len = std.enc.base64_decode_into(encoded, .Standard, mut pool.items.slice_mut(start, start + capacity)) catch {
+            std.Malformed { .. } => fail .InvalidBase64,
         }
-        let off: u32 = pool.len().to_u32()
-        let max_dec: u64 = ((b64_slice.len + 3u64) / 4u64) * 3u64
-        if max_dec <= 512u64 {
-            let dlen: u64 = std.enc.base64_decode_into(b64_slice, .Standard, mut decode_buf) catch { std.Malformed { .. } => fail .InvalidBase64 }
-            if dlen == 0u64 {
-                fail .BadFormat
-            }
-            for k in 0u64..dlen {
-                pool.push(decode_buf[k])
-            }
-            entry_off.push(off)
-            entry_len.push(dlen.to_u16())
-            entry_rank.push(rank.to_u32())
-        } else {
-            let dec: Vec<u8> = std.enc.base64_decode_vec(b64_slice, .Standard) catch { std.Malformed { .. } => fail .InvalidBase64 }
-            let dlen: u64 = dec.len()
-            if dlen == 0u64 || dlen > 65535u64 {
-                fail .BadFormat
-            }
-            for k in 0u64..dlen {
-                pool.push(dec[k])
-            }
-            entry_off.push(off)
-            entry_len.push(dlen.to_u16())
-            entry_rank.push(rank.to_u32())
-        }
+        pool.truncate(start + len)
+        entries.push(Entry { id: rank.to_u32(), start: start.to_u32(), len: len.to_u32() })
     }
 
-    build_tokenizer(kind, move pool, move entry_off, move entry_len, move entry_rank, move added)?
+    let vocab = build_vocab(move pool, move entries)?
+    index_added(mut vocab, added.view_of(), false)?
+    Tokenizer {
+        cache_id: std.sync.next_unique_id()
+        kind
+        added: build_added(move added, false)?
+        nfc: false
+        vocab: move vocab
+        model: .Ranks
+    }
 }
 
 pub fn load_tiktoken(data: [u8], encoding_name: str) -> Tokenizer fails { LoadError } {

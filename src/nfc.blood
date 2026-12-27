@@ -19,18 +19,26 @@ priv fn nfc_lookup(table: [u64], key: u64, bits: u64) -> u64 {
     0u64
 }
 
+priv fn nfc_properties(cp: u64) -> u64 {
+    let block = cp >> 5u64
+    if (NFC_BLOCKS[block >> 6u64] & (1u64 << (block & 63u64))) == 0u64 { return 0u64 }
+    nfc_lookup(NFC_PROPERTIES, cp, 9u64)
+}
+
+/// UAX #15 Quick_Check. Ordered marks with NFC_QC=Yes need no rewriting.
 priv fn nfc_needed(bytes: [u8]) -> bool {
     let i = 0u64
+    let previous = 0u64
     while i < bytes.len {
         if bytes[i] < 128u8 {
-            i += 1u64
+            previous = 0u64
+            i = std.bytes.find_non_ascii(bytes, i, bytes.len)
             continue
         }
         let (cp, width) = decode_utf8(bytes, i)
-        let block = cp.to_u64() >> 5u64
-        if (NFC_BLOCKS[block >> 6u64] & (1u64 << (block & 63u64))) != 0u64 && nfc_lookup(NFC_MAYBE, cp.to_u64(), 1u64) != 0u64 {
-            return true
-        }
+        let props = nfc_properties(cp.to_u64())
+        if props >= 256u64 || (props != 0u64 && props < previous) { return true }
+        previous = props
         i += width
     }
     false
@@ -54,7 +62,7 @@ priv fn nfc_decompose(cp: u64, mut points: Vec<u64>) {
         }
         return
     }
-    let cc = if cp < 768u64 { 0u64 } else { nfc_lookup(NFC_CLASSES, cp, 8u64) }
+    let cc = nfc_properties(cp) & 255u64
     points.push((cp << 8u64) | cc)
 }
 
@@ -111,6 +119,7 @@ priv fn nfc_pair(a: u64, b: u64) -> u64 {
     if a >= 0xAC00u64 && a < 0xD7A4u64 && (a - 0xAC00u64) % 28u64 == 0u64 && b > 0x11A7u64 && b < 0x11C3u64 {
         return a + b - 0x11A7u64
     }
+    if b >= 0x110000u64 || nfc_properties(b) < 256u64 { return 0u64 }
     nfc_lookup(NFC_COMPOSE, (a << 21u64) | b, 21u64)
 }
 
@@ -157,4 +166,22 @@ priv fn normalize_nfc(bytes: [u8]) -> Vec<u8> {
         }
     }
     move result
+}
+
+priv fn push_utf8_cp(mut out: Vec<u8>, cp: u32) {
+    if cp < 0x80u32 {
+        out.push(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
 }

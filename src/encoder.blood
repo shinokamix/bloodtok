@@ -1,6 +1,24 @@
 /// Reusable encoding over a read-only vocabulary.
 namespace bloodtok
 
+/// Count mode reuses the same ID buffer for every piece.
+priv struct TokenOutput {
+    ids: Vec<u32>
+    count_only: bool
+    total: u64
+}
+
+priv fn commit_output(mut out: TokenOutput) {
+    if out.count_only {
+        out.total += out.ids.len()
+        out.ids.clear()
+    }
+}
+
+priv fn emit_token(mut out: TokenOutput, id: u32) {
+    if out.count_only { out.total += 1u64 } else { out.ids.push(id) }
+}
+
 priv const MIN_CACHE_BYTES: u64 = 4096u64
 
 @derive(Copy, Eq)
@@ -16,152 +34,24 @@ pub struct Encoder {
 }
 
 pub fn Tokenizer.encoder(tok: Tokenizer, cache: bool = true) -> Encoder from { tok } {
-    Encoder { tok, scratch: make_scratch(cache) }
+    Encoder { tok, scratch: Scratch.new(cache) }
 }
 
 pub fn Encoder.clear_cache(mut enc: Encoder) {
-    reset_cache(mut enc.scratch)
+    enc.scratch.clear_cache()
 }
 
 /// Append IDs to the caller's buffer. Ordinary mode treats special tokens as text.
 @inline
 pub fn Encoder.encode_into(mut enc: Encoder, bytes: [u8], mut out: Vec<u32>, mode: EncodeMode = .Ordinary) {
-    encode_text(enc.tok, bytes, mut enc.scratch, mut out, mode)
+    enc.tok.encode_with(bytes, mut enc.scratch, mut out, mode)
 }
 
-/// Encode using an external reusable `Scratch` buffer (for shared/ref-counted vocabularies).
-@inline
-pub fn Tokenizer.encode_with(tok: Tokenizer, bytes: [u8], mut scratch: Scratch, mut out: Vec<u32>, mode: EncodeMode = .Ordinary) {
-    encode_text(tok, bytes, mut scratch, mut out, mode)
-}
-
-@inline
-priv fn encode_text(tok: Tokenizer, bytes: [u8], mut scratch: Scratch, mut out: Vec<u32>, mode: EncodeMode) {
-    if tok.has_ordinary_added || (mode == .WithSpecial && tok.added.len() > 0u64) {
-        encode_added(tok, mode, bytes, mut scratch, mut out)
-    } else {
-        encode_ordinary(tok, bytes, mut scratch, mut out)
-    }
-}
-
-priv fn encode_ordinary(
-    tok: Tokenizer,
-    bytes: [u8],
-    mut scratch: Scratch,
-    mut out: Vec<u32>,
-) {
-    match tok.model {
-        .Rank { .. } => {
-            std.bytes.validate_utf8(bytes) catch {
-                std.Malformed { at } => {
-                    encode_invalid(tok, bytes, std.bytes.utf8_rewind_incomplete(bytes, at), mut scratch, mut out)
-                    return
-                }
-            }
-            encode_pretokens(tok, bytes, mut scratch, mut out)
-        }
-        .Pair { nfc, .. } => {
-            if nfc && nfc_needed(bytes) {
-                let normalized = normalize_nfc(bytes)
-                encode_pretokens(tok, normalized.view_of(), mut scratch, mut out)
-            } else {
-                encode_pretokens(tok, bytes, mut scratch, mut out)
-            }
-        }
-    }
-}
-
-/// Match tiktoken's _encode_bytes. The last split may disappear when the
-/// remaining bytes arrive, so merge the last piece and the raw suffix together.
-@inline(never)
-priv fn encode_invalid(tok: Tokenizer, bytes: [u8], at: u64, mut scratch: Scratch, mut out: Vec<u32>) {
-    let prefix = bytes[0u64..at]
-    let base = out.len()
-    let start = 0u64
-    while start < at {
-        let end = match tok.kind {
-            .Cl100k => next_cl100k_or_qwen(prefix, start, 3u64, true),
-            .Qwen2 => next_cl100k_or_qwen(prefix, start, 1u64, false),
-            .O200k => next_o200k(prefix, start),
-            .R50k => next_r50k(prefix, start),
-        }
-        let before = out.len()
-        encode_piece(tok, prefix, start, end - start, mut scratch, mut out)
-        if end == at {
-            // The first token of the last piece can extend a whitespace run.
-            let keep = before
-            if space_token_len(tok, out[before]) > 0u64 {
-                while keep > base {
-                    let len = space_token_len(tok, out[keep - 1u64])
-                    if len == 0u64 { break }
-                    keep -= 1u64
-                    start -= len
-                }
-            }
-            out.truncate(keep)
-            break
-        }
-        start = end
-    }
-    encode_piece(tok, bytes, start, bytes.len - start, mut scratch, mut out)
-}
-
-priv fn space_token_len(tok: Tokenizer, id: u32) -> u64 {
-    let entry = tok.id_to_entry[id.to_u64()].to_u64()
-    let pos = tok.entry_off[entry].to_u64()
-    let len = tok.entry_len[entry].to_u64()
-    for i in pos..(pos + len) {
-        let b = tok.pool[i]
-        if b != ' ' && b != '\n' && b != '\t' { return 0u64 }
-    }
-    len
-}
-
-priv fn encode_pretokens(tok: Tokenizer, bytes: [u8], mut scratch: Scratch, mut out: Vec<u32>) {
-    match tok.kind {
-        .Cl100k => encode_loop_cl100k(tok, bytes, mut scratch, mut out, 3u64, true),
-        .Qwen2 => encode_loop_cl100k(tok, bytes, mut scratch, mut out, 1u64, false),
-        .O200k => encode_loop_o200k(tok, bytes, mut scratch, mut out),
-        .R50k => encode_loop_r50k(tok, bytes, mut scratch, mut out),
-    }
-}
-
-/// Scan left to right. At the first matching position, prefer the longest token.
-priv fn encode_added(tok: Tokenizer, mode: EncodeMode, bytes: [u8], mut scratch: Scratch, mut out: Vec<u32>) {
-    let ordinary = 0u64
-    let pos = 0u64
-    while pos < bytes.len {
-        let b = bytes[pos].to_u64()
-        if (tok.added_starts[b >> 6u64] & (1u64 << (b & 63u64))) == 0u64 {
-            pos += 1u64
-            continue
-        }
-        let best_len = 0u64
-        let best_id = NO_RANK
-        for token in tok.added {
-            if token.special && mode == .Ordinary {
-                continue
-            }
-            let text: [u8] = token.text
-            if text.len > best_len && text.len <= bytes.len - pos && slice_eq(bytes, pos, text, 0u64, text.len) {
-                best_len = text.len
-                best_id = token.id
-            }
-        }
-        if best_len == 0u64 {
-            pos += 1u64
-            continue
-        }
-        if ordinary < pos {
-            encode_ordinary(tok, bytes[ordinary..pos], mut scratch, mut out)
-        }
-        out.push(best_id)
-        pos += best_len
-        ordinary = pos
-    }
-    if ordinary < bytes.len {
-        encode_ordinary(tok, bytes[ordinary..bytes.len], mut scratch, mut out)
-    }
+/// In ordinary mode, only the explicitly allowed special IDs are recognized.
+pub fn Tokenizer.encode_with(tok: Tokenizer, bytes: [u8], mut scratch: Scratch, mut out: Vec<u32>, mode: EncodeMode = .Ordinary, allowed: [u32] = []) {
+    let output = TokenOutput { ids: std.mem.take(mut out), count_only: false, total: 0u64 }
+    encode_text(tok, bytes, mut scratch, mut output, mode, allowed)
+    out = move output.ids
 }
 
 pub fn Tokenizer.encode(tok: Tokenizer, bytes: [u8], mode: EncodeMode = .Ordinary) -> Vec<u32> {
@@ -172,7 +62,14 @@ pub fn Tokenizer.encode(tok: Tokenizer, bytes: [u8], mode: EncodeMode = .Ordinar
 }
 
 pub fn Tokenizer.count(tok: Tokenizer, bytes: [u8], mode: EncodeMode = .Ordinary) -> u64 {
-    tok.encode(bytes, mode).len()
+    let scratch = Scratch.new(bytes.len >= MIN_CACHE_BYTES)
+    tok.count_with(bytes, mut scratch, mode)
+}
+
+pub fn Tokenizer.count_with(tok: Tokenizer, bytes: [u8], mut scratch: Scratch, mode: EncodeMode = .Ordinary) -> u64 {
+    let out = TokenOutput { ids: [], count_only: true, total: 0u64 }
+    encode_text(tok, bytes, mut scratch, mut out, mode, [])
+    out.total + out.ids.len()
 }
 
 /// Each chunk borrows the same vocabulary and owns its encoder. Results retain input order.
@@ -186,14 +83,7 @@ pub fn Tokenizer.encode_batch(tok: Tokenizer, docs: [str], mode: EncodeMode = .O
     let res_mut: [Vec<u32>] = results.items.slice_mut(0u64, n)
     std.tasks.par_for_chunks_mut(mut res_mut, chunk_size) { chunk_idx, mut chunk =>
         let base: u64 = chunk_idx * chunk_size
-        let size = 0u64
-        for j in 0u64..chunk.len {
-            size += docs[base + j].len()
-            if size >= MIN_CACHE_BYTES {
-                break
-            }
-        }
-        let encoder = tok.encoder(size >= MIN_CACHE_BYTES)
+        let encoder = tok.encoder(chunk.len > 1u64 || docs[base].len() >= MIN_CACHE_BYTES)
         for j in 0u64..chunk.len {
             let doc_bytes: [u8] = docs[base + j]
             let out: Vec<u32> = Vec.with_capacity<u32>((doc_bytes.len >> 2u64) + 16u64)

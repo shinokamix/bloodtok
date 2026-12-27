@@ -1,0 +1,73 @@
+/// Raw added tokens split the input before normalization. Normalized tokens
+/// split each resulting text segment before pre-tokenization and model lookup.
+namespace bloodtok
+
+priv fn encode_text(tok: Tokenizer, bytes: [u8], mut scratch: Scratch, mut out: TokenOutput, mode: EncodeMode, allowed: [u32]) {
+    if scratch.owner != .Some(tok.cache_id) {
+        if scratch.owner is .Some(_) { scratch.clear_cache() }
+        scratch.owner = .Some(tok.cache_id)
+    }
+    let policy = special_policy(mode, allowed)
+    let pos = 0u64
+    while next_added(tok.added, tok.added.raw, policy, bytes, pos) is .Some(hit) {
+        if pos < hit.start {
+            normalize_segment(tok, bytes[pos..hit.start], policy, mut scratch, mut out)
+        }
+        emit_token(mut out, hit.id)
+        pos = hit.end
+    }
+    if pos < bytes.len {
+        normalize_segment(tok, bytes[pos..bytes.len], policy, mut scratch, mut out)
+    }
+}
+
+priv fn normalize_segment(tok: Tokenizer, bytes: [u8], policy: SpecialPolicy, mut scratch: Scratch, mut out: TokenOutput) {
+    if tok.nfc && nfc_needed(bytes) {
+        let normalized = normalize_nfc(bytes)
+        encode_normalized(tok, normalized.view_of(), policy, mut scratch, mut out)
+    } else {
+        encode_normalized(tok, bytes, policy, mut scratch, mut out)
+    }
+}
+
+priv fn encode_normalized(tok: Tokenizer, bytes: [u8], policy: SpecialPolicy, mut scratch: Scratch, mut out: TokenOutput) {
+    let pos = 0u64
+    while next_added(tok.added, tok.added.normalized, policy, bytes, pos) is .Some(hit) {
+        if pos < hit.start {
+            encode_pretokens(tok, bytes[pos..hit.start], mut scratch, mut out)
+        }
+        emit_token(mut out, hit.id)
+        pos = hit.end
+    }
+    if pos < bytes.len {
+        encode_pretokens(tok, bytes[pos..bytes.len], mut scratch, mut out)
+    }
+}
+
+priv fn encode_pretokens(tok: Tokenizer, bytes: [u8], mut scratch: Scratch, mut out: TokenOutput) {
+    if tok.model is .Ranks {
+        std.bytes.validate_utf8(bytes) catch {
+            std.Malformed { at } => {
+                encode_invalid(tok, bytes, std.bytes.utf8_rewind_incomplete(bytes, at), mut scratch, mut out)
+                return
+            }
+        }
+    }
+    grow_cache(mut scratch, bytes.len)
+    let start = 0u64
+    while start < bytes.len {
+        let end = next_piece(tok.kind, bytes, start)
+        encode_piece(tok, bytes[start..end], mut scratch, mut out.ids)
+        commit_output(mut out)
+        start = end
+    }
+}
+
+priv fn next_piece(kind: PreTokKind, bytes: [u8], start: u64) -> u64 {
+    match kind {
+        .Cl100k => next_cl100k_or_qwen(bytes, start, 3u64, true),
+        .Qwen2 => next_cl100k_or_qwen(bytes, start, 1u64, false),
+        .O200k => next_o200k(bytes, start),
+        .R50k => next_r50k(bytes, start),
+    }
+}

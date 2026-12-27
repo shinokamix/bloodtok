@@ -320,6 +320,11 @@ fn generate_cases() -> Vec<String> {
         }
         out.push(format!("{} 世界\r\nDon't", "x".repeat(n)));
     }
+    for n in [31, 32, 33, 63, 64, 65] {
+        for transition in ["'re1234", "  \r\nЖ", "!中42"] {
+            out.push(format!("{}{transition}{}", "a".repeat(n), " xyz".repeat(18)));
+        }
+    }
     let parts = ["a", "AAA", "b", "7", "0123", "'s", " ", "\t", "\r", "\n", "!", "Ж", "中", "🐍", "é", "한", "\0"];
     let mut state: u64 = 1729;
     let mut next_u64 = || {
@@ -337,7 +342,8 @@ fn generate_cases() -> Vec<String> {
 }
 
 fn build_pairs(fixtures: &Path) -> Result<Vec<PairModel>> {
-    let mut base: serde_json::Value = serde_json::from_str(&fs::read_to_string(fixtures.join("mini.json"))?)?;
+    let mini: serde_json::Value = serde_json::from_str(&fs::read_to_string(fixtures.join("mini.json"))?)?;
+    let mut base = mini.clone();
     let vocab = base["model"]["vocab"].as_object_mut().context("model.vocab")?;
     for (k, v) in [("bc", 261), ("ab", 262), ("abc", 263)] {
         vocab.insert(k.into(), serde_json::json!(v));
@@ -362,9 +368,92 @@ fn build_pairs(fixtures: &Path) -> Result<Vec<PairModel>> {
         serde_json::json!([["b", "c"], ["a", "b"], ["ab", "c"]]),
         serde_json::json!([]),
     ];
-    merge_sets.into_iter().map(|merges| {
+    let mut normalized = base.clone();
+    for (i, content) in ["<e\u{0301}>", "<é>end", "x<tool>"].into_iter().enumerate() {
+        let mut item = template.clone();
+        item["content"] = serde_json::json!(content);
+        item["id"] = serde_json::json!(267 + i);
+        item["special"] = serde_json::json!(false);
+        item["normalized"] = serde_json::json!(true);
+        normalized["added_tokens"].as_array_mut().unwrap().push(item);
+    }
+    let normalized_texts = [
+        "<e\u{0301}>", "<é>end", "x<tool>", "x<tool>end<e\u{0301}>end", "<é><é>end",
+    ].map(str::to_string);
+    let mut models = merge_sets.into_iter().map(|merges| {
         let mut model = base.clone();
         model["model"]["merges"] = merges;
+        (model, texts.as_slice())
+    }).collect::<Vec<_>>();
+    normalized["model"]["merges"] = serde_json::json!([]);
+    models.push((normalized, normalized_texts.as_slice()));
+    // A lower-rank neighbour can appear between repeated occurrences of a pair.
+    let mut reordered = base.clone();
+    reordered["model"]["vocab"]["aba"] = serde_json::json!(900);
+    reordered["model"]["merges"] = serde_json::json!(["ab a", "a b"]);
+    let repeated = [4, 8, 9, 23, 24, 25, 26, 64].map(|n| "ab".repeat(32)[..n].to_string());
+    models.push((reordered, repeated.as_slice()));
+
+    let mut direct = base.clone();
+    direct["model"]["ignore_merges"] = serde_json::json!(true);
+    direct["model"]["merges"] = serde_json::json!([]);
+    let direct_texts = ["abc".to_string(), "a".repeat(32), "a".repeat(33)];
+    models.push((direct, direct_texts.as_slice()));
+
+    let mut shared = base.clone();
+    shared["model"]["dropout"] = serde_json::json!(0.0);
+    shared["model"]["unk_token"] = serde_json::json!("<unused>");
+    shared["model"]["byte_fallback"] = serde_json::json!(true);
+    shared["model"]["merges"] = serde_json::json!(["a b", "b c", "a b"]);
+    for (text, id) in [("ab", 262), ("a", 97), ("bc", 800), ("<new>", 900)] {
+        let mut token = template.clone();
+        token["content"] = serde_json::json!(text);
+        token["special"] = serde_json::json!(false);
+        token["id"] = serde_json::json!(id);
+        shared["added_tokens"].as_array_mut().unwrap().push(token);
+    }
+    let shared_texts = ["aba", "a", "ab", "bc", "<new>abc"].map(str::to_string);
+    models.push((shared, shared_texts.as_slice()));
+
+    let mut duplicate = base.clone();
+    duplicate["model"]["merges"] = serde_json::json!(["a b", "b c", "a b"]);
+    let duplicate_texts = ["abc".to_string(), "abc".repeat(12)];
+    models.push((duplicate, duplicate_texts.as_slice()));
+
+    let mut flags = base.clone();
+    flags["added_tokens"].as_array_mut().unwrap().push(serde_json::json!({
+        "content":"<tag>", "id":999, "normalized":true, "special":false,
+        "single_word":true, "lstrip":true, "rstrip":true
+    }));
+    let flag_texts = [" <tag>  ", "x<tag>", "<tag>中", "_<tag>", "Ж<tag>", "x  <tag>\u{3000}!", "<tag> <tag>", "<tag>\u{301}", "<tag>\u{200d}"].map(str::to_string);
+    models.push((flags, flag_texts.as_slice()));
+
+    // The model's byte spelling takes precedence when decoding shared IDs.
+    let mut space = mini.clone();
+    let mut ordinary = template.clone();
+    ordinary["special"] = serde_json::json!(false);
+    ordinary["content"] = serde_json::json!("Ġ");
+    ordinary["id"] = serde_json::json!(32);
+    space["added_tokens"].as_array_mut().unwrap().push(ordinary.clone());
+    let space_texts = ["hello world", "Ġ", "a Ġ a"].map(str::to_string);
+    models.push((space, space_texts.as_slice()));
+
+    // The first new ID in this sparse vocabulary is also the model ID of aa.
+    let sparse_texts = ["aaaa", "<new>", "aa<new>aa"].map(str::to_string);
+    for (first, second, control) in [("aa", "<new>", false), ("<new>", "aa", false), ("<new>", "aa", true)] {
+        let mut sparse = mini.clone();
+        sparse["model"]["vocab"]["aa"] = serde_json::json!(262);
+        for (i, content) in [first, second].into_iter().enumerate() {
+            let mut item = ordinary.clone();
+            item["content"] = serde_json::json!(content);
+            item["id"] = serde_json::json!(60000 + i);
+            item["control"] = serde_json::json!(control && i == 1);
+            sparse["added_tokens"].as_array_mut().unwrap().push(item);
+        }
+        models.push((sparse, sparse_texts.as_slice()));
+    }
+
+    models.into_iter().map(|(model, texts)| {
         let source = serde_json::to_string(&model)?;
         let tok = hf_from_str(&source)?;
         let examples = texts.iter().map(|text| {

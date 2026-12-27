@@ -276,8 +276,8 @@ pub fn bloodtok_encoder_clear_cache(enc: u64) -> i32 {
     }
 }
 
-@export("bloodtok_encoder_encode")
-pub fn bloodtok_encoder_encode(enc: u64, text: [u8], mode: u32, mut dst: [u32], mut out_len: [u64]) -> i32 {
+@export("bloodtok_encoder_encode_into")
+pub fn bloodtok_encoder_encode_into(enc: u64, text: [u8], mode: u32, allowed: [u32], mut dst: [u32], mut out_len: [u64]) -> i32 {
     if out_len.len < 1u64 || mode > 1u32 {
         return STATUS_INVALID_ARG
     }
@@ -285,7 +285,7 @@ pub fn bloodtok_encoder_encode(enc: u64, text: [u8], mode: u32, mut dst: [u32], 
     let policy: bloodtok.EncodeMode = if mode == 1u32 { .WithSpecial } else { .Ordinary }
     with_encoder(enc) { tok, mut scratch, mut out_ids, _ =>
         out_ids.clear()
-        tok.encode_with(text, mut scratch, mut out_ids, policy)
+        tok.encode_with(text, mut scratch, mut out_ids, policy, allowed)
         copy_slice<u32>(out_ids.view_of(), mut dst, mut out_len)
     }
 }
@@ -307,10 +307,8 @@ pub fn bloodtok_encoder_count(enc: u64, text: [u8], mut out_len: [u64]) -> i32 {
         return STATUS_INVALID_ARG
     }
     out_len[0u64] = 0u64
-    with_encoder(enc) { tok, mut scratch, mut out_ids, _ =>
-        out_ids.clear()
-        tok.encode_with(text, mut scratch, mut out_ids, .Ordinary)
-        out_len[0u64] = out_ids.len()
+    with_encoder(enc) { tok, mut scratch, _, _ =>
+        out_len[0u64] = tok.count_with(text, mut scratch)
         STATUS_OK
     }
 }

@@ -1,0 +1,42 @@
+namespace bloodtok
+
+/// A collision replaces one entry. No spill buffers or borrowed input.
+@derive(Copy)
+priv struct CachedPiece {
+    key: [u8; 24]
+    len: u8
+    ids: [u32; 8]
+    count: u8
+}
+
+priv const EMPTY_CACHE: CachedPiece = CachedPiece {
+    key: [0u8; 24], len: 0u8, ids: [0u32; 8], count: 0u8
+}
+
+pub struct Scratch {
+    priv symbols: Vec<Symbol>
+    priv queue: std.BinaryHeap<std.Reverse<(u32, u64)>>
+    priv cache: Vec<CachedPiece>
+    priv owner: Option<u64>
+}
+
+pub fn Scratch.new(enable_cache: bool = true) -> Scratch {
+    Scratch {
+        symbols: [], queue: std.BinaryHeap.new<std.Reverse<(u32, u64)>>(),
+        cache: Vec.filled<CachedPiece>(if enable_cache { 256u64 } else { 0u64 }, EMPTY_CACHE),
+        owner: .None
+    }
+}
+
+/// Keep short requests small. Grow to roughly one slot per 32 input bytes,
+/// always a power of two for the direct-mapped lookup.
+priv fn grow_cache(mut s: Scratch, bytes: u64) {
+    let slots = s.cache.len()
+    if slots == 0u64 { return }
+    while slots < 32768u64 && slots * 32u64 < bytes { slots *= 2u64 }
+    if slots > s.cache.len() { s.cache = Vec.filled<CachedPiece>(slots, EMPTY_CACHE) }
+}
+
+pub fn Scratch.clear_cache(mut s: Scratch) {
+    for entry in mut s.cache { entry.len = 0u8 }
+}

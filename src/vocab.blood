@@ -1,487 +1,114 @@
-/// Both file formats use the same byte vocabulary and token ID index.
 namespace bloodtok
 
-priv const NO_RANK: u32 = 0xFFFF_FFFFu32
-priv const EMPTY_SLOT: u32 = 0xFFFF_FFFFu32
-priv const FIB_MUL: u64 = 0x9E37_79B9_7F4A_7C15u64
+priv const MISSING: u32 = std.u32.MAX
 
-/// 16-byte inline vocab slot for 1..=7 byte tokens (4 slots per 64B cache line, 1-load direct probe).
 @derive(Copy)
-@align(16)
-priv struct Fast7Slot {
-    key: u64
-    rank: u32
-    _pad: u32
+priv struct Entry {
+    id: u32
+    start: u32
+    len: u32
 }
 
-/// 32-byte inline vocab slot for 8..=15 byte tokens (2 slots per 64B cache line, 1-load direct probe).
-@derive(Copy)
-@align(32)
-priv struct Fast15Slot {
-    k0: u64
-    k1: u64
-    rank: u32
-    _pad0: u32
-    _pad1: u64
-}
-
-priv fn empty_fast7_slot() -> Fast7Slot {
-    Fast7Slot { key: 0u64, rank: NO_RANK, _pad: 0u32 }
-}
-
-priv fn empty_fast15_slot() -> Fast15Slot {
-    Fast15Slot { k0: 0u64, k1: 0u64, rank: NO_RANK, _pad0: 0u32, _pad1: 0u64 }
-}
-
-pub struct AddedToken {
-    pub special: bool
-    pub text: str
-    pub id: u32
-}
-
-priv enum BpeModel {
-    Rank {
-        /// L2-resident 256x256 lookup for all 2-byte tokens (`(b0 << 8) | b1 -> rank`, 256 KiB).
-        byte_pair_ranks: Vec<u32>
-    }
-    Pair {
-        direct_short: bool
-        nfc: bool
-        pair_priority: Map<u64, u32>
-        merge_ids: Vec<u32>
-    }
+/// Tokens can contain arbitrary bytes. Store them once and index the same
+/// entries by exact byte string (encoding) and external ID (decoding).
+priv struct ByteVocab {
+    pool: Vec<u8>
+    entries: Vec<Entry>
+    slots: Vec<u32>
+    by_id: Vec<u32>
+    single: [u32; 256]
+    max_len: u64
 }
 
 pub struct Tokenizer {
+    priv cache_id: u64
     priv kind: PreTokKind
-    /// Concatenated raw bytes of all mergeable tokens.
-    priv pool: Vec<u8>
-    priv entry_off: Vec<u32>
-    priv entry_len: Vec<u16>
-    priv entry_rank: Vec<u32>
-    /// Direct lookup for 1-byte tokens (`0..256 -> rank`).
-    priv byte_ranks: [u32; 256]
-    /// Direct-probe Fibonacci open-addressed table for ALL 1..=7 byte tokens (1 memory load per hit!).
-    priv flat7: Vec<Fast7Slot>
-    priv flat7_mask: u64
-    priv flat7_shift: u64
-    /// Direct-probe Fibonacci open-addressed table for ALL 8..=15 byte tokens (1 memory load per hit!).
-    priv flat15: Vec<Fast15Slot>
-    priv flat15_mask: u64
-    priv flat15_shift: u64
-    /// Open-addressed hash table for rare tokens of length >= 16 bytes (`bytes -> entry_idx`).
-    priv slots: Vec<u32>
-    priv mask: u64
-    /// Entries after the mergeable vocabulary index into `added`. Gaps stay empty.
-    priv id_to_entry: Vec<u32>
-    priv added: Vec<AddedToken>
-    priv added_starts: [u64; 4]
-    priv has_ordinary_added: bool
-    priv model: BpeModel
+    priv added: AddedVocabulary
+    priv nfc: bool
+    priv vocab: ByteVocab
+    priv model: Model
 }
 
-/// One past the largest token ID, including any gaps.
 pub fn Tokenizer.n_vocab(tok: Tokenizer) -> u64 {
-    tok.id_to_entry.len()
+    tok.vocab.by_id.len()
 }
 
 pub fn Tokenizer.added_tokens(tok: Tokenizer) -> [AddedToken] {
-    tok.added.view_of()
+    tok.added.tokens.view_of()
 }
 
-/// Packs 1..=7 bytes + length tag into a single non-zero `u64` using single-instruction `load_u64_le`.
-@inline
-@overflow(wrap)
-priv fn pack_le7(data: [u8], start: u64, len: u64) -> u64 {
-    let tag: u64 = len << 56u64
-    if start + 8u64 <= data.len {
-        let mask: u64 = (1u64 << (len << 3u64)) - 1u64
-        return tag | (std.bytes.load_u64_le(data, start) & mask)
-    }
-    let v: u64 = tag
-    for i in 0u64..len {
-        v |= data[start + i].to_u64() << (i << 3u64)
-    }
-    v
+priv fn entry_bytes(vocab: ByteVocab, index: u32) -> [u8] from { vocab } {
+    let e = vocab.entries[index.to_u64()]
+    let start = e.start.to_u64()
+    vocab.pool.view_of()[start..(start + e.len.to_u64())]
 }
 
-/// Packs 8..=15 bytes + length tag into `(k0, k1)` using at most two `load_u64_le` instructions.
+/// Linear probing at <= 50% occupancy. Hash collisions always compare bytes.
 @inline
-@overflow(wrap)
-priv fn pack_8_15(data: [u8], start: u64, len: u64) -> (u64, u64) {
-    let k0: u64 = std.bytes.load_u64_le(data, start)
-    let rem: u64 = len - 8u64
-    let tag: u64 = len << 56u64
-    if rem == 0u64 {
-        return (k0, tag)
+priv fn find_slot(vocab: ByteVocab, bytes: [u8]) -> u64 {
+    let mask = vocab.slots.len() - 1u64
+    let i = std.hash.wyhash(bytes, 0u64) & mask
+    while vocab.slots[i] != MISSING {
+        if std.bytes.eq(entry_bytes(vocab, vocab.slots[i]), bytes) { break }
+        i = (i + 1u64) & mask
     }
-    if start + 16u64 <= data.len {
-        let mask: u64 = (1u64 << (rem << 3u64)) - 1u64
-        return (k0, tag | (std.bytes.load_u64_le(data, start + 8u64) & mask))
-    }
-    let v: u64 = tag
-    for i in 0u64..rem {
-        v |= data[start + 8u64 + i].to_u64() << (i << 3u64)
-    }
-    (k0, v)
+    i
 }
 
 @inline
-@overflow(wrap)
-priv fn hash_long(data: [u8], start: u64, len: u64) -> u64 {
-    std.hash.wyhash(data[start..(start + len)], 0x517C_C1B7_2722_0A95u64)
+priv fn token_id(vocab: ByteVocab, bytes: [u8]) -> u32 {
+    if bytes.len == 1u64 { return vocab.single[bytes[0u64].to_u64()] }
+    if bytes.len > vocab.max_len { return MISSING }
+    let i = vocab.slots[find_slot(vocab, bytes)]
+    if i == MISSING { MISSING } else { vocab.entries[i.to_u64()].id }
 }
 
-@inline
-@overflow(wrap)
-priv fn slice_eq(a: [u8], a_off: u64, b: [u8], b_off: u64, len: u64) -> bool {
-    let i: u64 = 0u64
-    while i + 8u64 <= len {
-        if std.bytes.load_u64_le(a, a_off + i) != std.bytes.load_u64_le(b, b_off + i) {
-            return false
-        }
-        i += 8u64
+priv fn build_vocab(move pool: Vec<u8>, move entries: Vec<Entry>) -> ByteVocab fails { LoadError } {
+    if entries.len() < 256u64 || pool.len() > std.u32.MAX.to_u64() { fail .BadFormat }
+    let capacity = 1u64
+    while capacity < 2u64 * entries.len() { capacity *= 2u64 }
+    let max_id = 0u32
+    for e in entries {
+        if e.id > max_id { max_id = e.id }
     }
-    while i < len {
-        if a[a_off + i] != b[b_off + i] {
-            return false
-        }
-        i += 1u64
+    if max_id.to_u64() > MAX_TOKEN_ID { fail .InvalidRank }
+    let vocab = ByteVocab {
+        pool: move pool, entries: move entries, max_len: 0u64,
+        single: [MISSING; 256], slots: Vec.filled<u32>(capacity, MISSING),
+        by_id: Vec.filled<u32>(max_id.to_u64() + 1u64, MISSING)
     }
-    true
+    for i in 0u64..vocab.entries.len() {
+        let e = vocab.entries[i]
+        if e.len == 0u32 || e.len > 65535u32 { fail .BadFormat }
+        if vocab.by_id[e.id.to_u64()] != MISSING { fail .InvalidRank }
+        let slot = find_slot(vocab, entry_bytes(vocab, i.to_u32()))
+        if vocab.slots[slot] != MISSING { fail .BadFormat }
+        vocab.slots[slot] = i.to_u32()
+        vocab.by_id[e.id.to_u64()] = i.to_u32()
+        if e.len.to_u64() > vocab.max_len { vocab.max_len = e.len.to_u64() }
+        if e.len == 1u32 { vocab.single[vocab.pool[e.start.to_u64()].to_u64()] = e.id }
+    }
+    for id in vocab.single {
+        if id == MISSING { fail .BadFormat }
+    }
+    move vocab
 }
 
-/// Direct-probe Fibonacci lookup for 1..=7 byte tokens.
-@inline
-@overflow(wrap)
-priv fn lookup_flat7(tok: Tokenizer, k0: u64) -> u32 {
-    let idx: u64 = (k0 * FIB_MUL) >> tok.flat7_shift
-    let f7: [Fast7Slot] = tok.flat7.view_of()
-    let mask: u64 = tok.flat7_mask
-    loop {
-        let s: Fast7Slot = f7[idx]
-        if s.key == k0 {
-            return s.rank
-        }
-        if s.key == 0u64 {
-            return NO_RANK
-        }
-        idx = (idx + 1u64) & mask
+/// HF may reuse a model ID for matching. Its original bytes still own decoding.
+priv fn index_added(mut vocab: ByteVocab, tokens: [AddedToken], allow_model_ids: bool) fails { LoadError } {
+    let size = vocab.by_id.len()
+    for t in tokens {
+        if t.id.to_u64() > MAX_TOKEN_ID { fail .InvalidRank }
+        if t.id.to_u64() >= size { size = t.id.to_u64() + 1u64 }
     }
-}
-
-/// Direct-probe Fibonacci lookup for 8..=15 byte tokens.
-@inline
-@overflow(wrap)
-priv fn lookup_flat15(tok: Tokenizer, k0: u64, k1: u64) -> u32 {
-    let idx: u64 = ((k0 ^ (k1 * FIB_MUL)) * FIB_MUL) >> tok.flat15_shift
-    let f15: [Fast15Slot] = tok.flat15.view_of()
-    let mask: u64 = tok.flat15_mask
-    loop {
-        let s: Fast15Slot = f15[idx]
-        if s.k0 == k0 && s.k1 == k1 {
-            return s.rank
-        }
-        if s.k1 == 0u64 {
-            return NO_RANK
-        }
-        idx = (idx + 1u64) & mask
-    }
-}
-
-@inline(never)
-@overflow(wrap)
-priv fn lookup_long(tok: Tokenizer, data: [u8], start: u64, len: u64) -> u32 {
-    let h: u64 = hash_long(data, start, len)
-    let mask: u64 = tok.mask
-    let idx: u64 = h & mask
-    let slots: [u32] = tok.slots.view_of()
-    let pool: [u8] = tok.pool.view_of()
-    let offs: [u32] = tok.entry_off.view_of()
-    let lens: [u16] = tok.entry_len.view_of()
-    let ranks: [u32] = tok.entry_rank.view_of()
-    loop {
-        let e: u32 = slots[idx]
-        if e == EMPTY_SLOT {
-            return NO_RANK
-        }
-        let ei: u64 = e.to_u64()
-        if lens[ei].to_u64() == len {
-            let off: u64 = offs[ei].to_u64()
-            if slice_eq(pool, off, data, start, len) {
-                return ranks[ei]
-            }
-        }
-        idx = (idx + 1u64) & mask
-    }
-}
-
-/// Zero-allocation rank lookup for `data[start..(start + len)]`. Returns `NO_RANK` if absent.
-@inline
-@overflow(wrap)
-priv fn lookup_rank(tok: Tokenizer, data: [u8], start: u64, len: u64) -> u32 {
-    if len == 1u64 {
-        return tok.byte_ranks[data[start].to_u64()]
-    }
-    if len == 2u64 {
-        if tok.model is .Rank { byte_pair_ranks } {
-            let pair_idx: u64 = (data[start].to_u64() << 8u64) | data[start + 1u64].to_u64()
-            return byte_pair_ranks[pair_idx]
-        }
-    }
-    if len <= 7u64 {
-        return lookup_flat7(tok, pack_le7(data, start, len))
-    }
-    if len <= 15u64 {
-        let (k0, k1) = pack_8_15(data, start, len)
-        return lookup_flat15(tok, k0, k1)
-    }
-    lookup_long(tok, data, start, len)
-}
-
-/// Build both directions once. The BPE loops assume every byte has a unique ID.
-@overflow(wrap)
-priv fn build_tokenizer(
-    kind: PreTokKind,
-    move pool: Vec<u8>,
-    move entry_off: Vec<u32>,
-    move entry_len: Vec<u16>,
-    move entry_rank: Vec<u32>,
-    move added: Vec<AddedToken>,
-    hf: bool = false,
-    nfc: bool = false,
-) -> Tokenizer fails { LoadError } {
-    let n_entries: u64 = entry_rank.len()
-    if entry_off.len() != n_entries || entry_len.len() != n_entries || pool.len() > std.u32.MAX.to_u64() {
-        fail .BadFormat
-    }
-    if n_entries < 256u64 || n_entries + added.len() > MAX_TOKEN_ID + 1u64 {
-        fail .BadFormat
-    }
-    let n_fast7: u64 = 0u64
-    let n_fast15: u64 = 0u64
-    let n_long: u64 = 0u64
-    for i in 0u64..n_entries {
-        let l: u64 = entry_len[i].to_u64()
-        if l == 0u64 || entry_off[i].to_u64() + l > pool.len() {
-            fail .BadFormat
-        }
-        if l <= 7u64 {
-            n_fast7 += 1u64
-        } else if l <= 15u64 {
-            n_fast15 += 1u64
-        } else {
-            n_long += 1u64
-        }
-    }
-
-    // Direct-probe Fibonacci table for ALL 1..=7 byte tokens (~48% load factor -> ~85% 1-probe hits!)
-    let f7bits: u64 = 5u64
-    let f7cap: u64 = 32u64
-    while f7cap * 10u64 < n_fast7 * 21u64 {
-        f7cap <<= 1u64
-        f7bits += 1u64
-    }
-    let f7mask: u64 = f7cap - 1u64
-    let f7shift: u64 = 64u64 - f7bits
-    let flat7: Vec<Fast7Slot> = Vec.with_capacity<Fast7Slot>(f7cap)
-    let ef7: Fast7Slot = empty_fast7_slot()
-    for _ in 0u64..f7cap {
-        flat7.push(ef7)
-    }
-
-    // Direct-probe Fibonacci table for ALL 8..=15 byte tokens (~48% load factor)
-    let f15bits: u64 = 5u64
-    let f15cap: u64 = 32u64
-    while f15cap * 10u64 < n_fast15 * 21u64 {
-        f15cap <<= 1u64
-        f15bits += 1u64
-    }
-    let f15mask: u64 = f15cap - 1u64
-    let f15shift: u64 = 64u64 - f15bits
-    let flat15: Vec<Fast15Slot> = Vec.with_capacity<Fast15Slot>(f15cap)
-    let ef15: Fast15Slot = empty_fast15_slot()
-    for _ in 0u64..f15cap {
-        flat15.push(ef15)
-    }
-
-    // Fallback table for >= 16 byte tokens
-    let lcap: u64 = 16u64
-    while lcap * 9u64 < n_long * 21u64 {
-        lcap <<= 1u64
-    }
-    let lmask: u64 = lcap - 1u64
-    let slots: Vec<u32> = Vec.with_capacity<u32>(lcap)
-    for _ in 0u64..lcap {
-        slots.push(EMPTY_SLOT)
-    }
-
-    let byte_ranks: [u32; 256] = [NO_RANK; 256]
-    let byte_pair_ranks: Vec<u32> = if hf { [] } else { Vec.with_capacity<u32>(65536u64) }
-    if !hf {
-        for _ in 0u64..65536u64 {
-            byte_pair_ranks.push(NO_RANK)
-        }
-    }
-
-    // Reject duplicate byte sequences while probing the encoding tables.
-    let max_id: u32 = 0u32
-    let pool_view: [u8] = pool.view_of()
-    for i in 0u64..n_entries {
-        let off: u64 = entry_off[i].to_u64()
-        let len: u64 = entry_len[i].to_u64()
-        let rank: u32 = entry_rank[i]
-        if rank > max_id {
-            max_id = rank
-        }
-        if len == 1u64 {
-            byte_ranks[pool_view[off].to_u64()] = rank
-        } else if len == 2u64 && !hf {
-            let pidx: u64 = (pool_view[off].to_u64() << 8u64) | pool_view[off + 1u64].to_u64()
-            byte_pair_ranks[pidx] = rank
-        }
-        if len <= 7u64 {
-            let k0: u64 = pack_le7(pool_view, off, len)
-            let idx: u64 = (k0 * FIB_MUL) >> f7shift
-            while flat7[idx].key != 0u64 {
-                if flat7[idx].key == k0 {
-                    fail .BadFormat
-                }
-                idx = (idx + 1u64) & f7mask
-            }
-            flat7[idx] = Fast7Slot { key: k0, rank, _pad: 0u32 }
-        } else if len <= 15u64 {
-            let (k0, k1) = pack_8_15(pool_view, off, len)
-            let idx: u64 = ((k0 ^ (k1 * FIB_MUL)) * FIB_MUL) >> f15shift
-            while flat15[idx].k1 != 0u64 {
-                if flat15[idx].k0 == k0 && flat15[idx].k1 == k1 {
-                    fail .BadFormat
-                }
-                idx = (idx + 1u64) & f15mask
-            }
-            flat15[idx] = Fast15Slot { k0, k1, rank, _pad0: 0u32, _pad1: 0u64 }
-        } else {
-            let h: u64 = hash_long(pool_view, off, len)
-            let idx: u64 = h & lmask
-            while slots[idx] != EMPTY_SLOT {
-                let other: u64 = slots[idx].to_u64()
-                if entry_len[other].to_u64() == len && slice_eq(pool_view, off, pool_view, entry_off[other].to_u64(), len) {
-                    fail .BadFormat
-                }
-                idx = (idx + 1u64) & lmask
-            }
-            slots[idx] = i.to_u32()
-        }
-    }
-
-    for b in 0u64..256u64 {
-        if byte_ranks[b] == NO_RANK {
-            fail .BadFormat
-        }
-    }
-    let has_ordinary_added = false
-    let added_starts: [u64; 4] = [0u64; 4]
-    let names: Set<str> = Set.new<str>()
-    for i in 0u64..added.len() {
-        if added[i].text.is_empty() || !names.insert(added[i].text.clone()) {
-            fail .BadFormat
-        }
-        let b0 = added[i].text.byte(0u64).to_u64()
-        added_starts[b0 >> 6u64] = added_starts[b0 >> 6u64] | (1u64 << (b0 & 63u64))
-        if !added[i].special {
-            has_ordinary_added = true
-        }
-        let sid: u32 = added[i].id
-        if sid > max_id {
-            max_id = sid
-        }
-    }
-
-    let dec_len: u64 = max_id.to_u64() + 1u64
-    if max_id.to_u64() > MAX_TOKEN_ID || n_entries + added.len() > dec_len {
-        fail .InvalidRank
-    }
-    let id_to_entry: Vec<u32> = Vec.with_capacity<u32>(dec_len)
-    for _ in 0u64..dec_len {
-        id_to_entry.push(EMPTY_SLOT)
-    }
-    for i in 0u64..(n_entries + added.len()) {
-        let id: u32 = if i < n_entries { entry_rank[i] } else { added[i - n_entries].id }
-        if id_to_entry[id.to_u64()] != EMPTY_SLOT {
+    vocab.by_id.reserve(size - vocab.by_id.len())
+    while vocab.by_id.len() < size { vocab.by_id.push(MISSING) }
+    for i in 0u64..tokens.len {
+        let id = tokens[i].id.to_u64()
+        if vocab.by_id[id] != MISSING {
+            if allow_model_ids && vocab.by_id[id].to_u64() < vocab.entries.len() { continue }
             fail .InvalidRank
         }
-        id_to_entry[id.to_u64()] = i.to_u32()
+        vocab.by_id[id] = (vocab.entries.len() + i).to_u32()
     }
-
-    let model: BpeModel = if hf {
-        .Pair {
-            direct_short: false
-            nfc
-            pair_priority: Map.new<u64, u32>()
-            merge_ids: []
-        }
-    } else {
-        .Rank { byte_pair_ranks: move byte_pair_ranks }
-    }
-
-    Tokenizer {
-        kind
-        pool: move pool
-        entry_off: move entry_off
-        entry_len: move entry_len
-        entry_rank: move entry_rank
-        byte_ranks
-        flat7: move flat7
-        flat7_mask: f7mask
-        flat7_shift: f7shift
-        flat15: move flat15
-        flat15_mask: f15mask
-        flat15_shift: f15shift
-        slots: move slots
-        mask: lmask
-        id_to_entry: move id_to_entry
-        added: move added
-        added_starts
-        has_ordinary_added
-        model: move model
-    }
-}
-
-@derive(Copy, Eq, Show)
-pub struct UnknownToken {
-    pub id: u32
-}
-
-/// Append decoded raw bytes into `out` or fail at the first ID absent from this vocabulary.
-pub fn Tokenizer.decode_bytes_into(tok: Tokenizer, tokens: [u32], mut out: std.bytes.Bytes) fails { UnknownToken } {
-    let id_map: [u32] = tok.id_to_entry.view_of()
-    let pool: [u8] = tok.pool.view_of()
-    let offs: [u32] = tok.entry_off.view_of()
-    let lens: [u16] = tok.entry_len.view_of()
-    for i in 0u64..tokens.len {
-        let id: u32 = tokens[i]
-        let index: u64 = id.to_u64()
-        if index >= id_map.len || id_map[index] == EMPTY_SLOT {
-            fail UnknownToken { id }
-        }
-        let entry: u64 = id_map[index].to_u64()
-        if entry < offs.len {
-            let off: u64 = offs[entry].to_u64()
-            out.push_bytes(pool[off..(off + lens[entry].to_u64())])
-        } else {
-            out.push_str(tok.added[entry - offs.len].text)
-        }
-    }
-}
-
-/// Return raw bytes or fail at the first ID absent from this vocabulary.
-pub fn Tokenizer.decode_bytes(tok: Tokenizer, tokens: [u32]) -> std.bytes.Bytes fails { UnknownToken } {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(tokens.len * 4u64)
-    tok.decode_bytes_into(tokens, mut out)?
-    move out
-}
-
-pub fn Tokenizer.decode(tok: Tokenizer, tokens: [u32]) -> str fails { UnknownToken, std.Malformed } {
-    let b: std.bytes.Bytes = tok.decode_bytes(tokens)?
-    b.to_str()?
 }

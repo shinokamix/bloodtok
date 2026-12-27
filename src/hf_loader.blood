@@ -20,164 +20,6 @@ priv fn make_byte_level_inv() -> [u16; 324] {
 
 priv const BYTE_LEVEL_INV: [u16; 324] = make_byte_level_inv()
 
-@inline
-priv fn skip_ws(data: [u8], pos: u64) -> u64 {
-    let n: u64 = data.len
-    let p: u64 = pos
-    while p < n {
-        let b: u8 = data[p]
-        if b == ' ' || b == '\n' || b == '\r' || b == '\t' {
-            p += 1u64
-        } else {
-            break
-        }
-    }
-    p
-}
-
-@inline
-priv fn hex_val(b: u8) -> u32 fails { LoadError } {
-    if b >= '0' && b <= '9' {
-        return (b - '0').to_u32()
-    }
-    if b >= 'a' && b <= 'f' {
-        return (b - 'a').to_u32() + 10u32
-    }
-    if b >= 'A' && b <= 'F' {
-        return (b - 'A').to_u32() + 10u32
-    }
-    fail .BadFormat
-}
-
-priv fn parse_hex4(data: [u8], pos: u64) -> u32 fails { LoadError } {
-    if pos + 4u64 > data.len {
-        fail .BadFormat
-    }
-    (hex_val(data[pos])? << 12u32)
-        | (hex_val(data[pos + 1u64])? << 8u32)
-        | (hex_val(data[pos + 2u64])? << 4u32)
-        | hex_val(data[pos + 3u64])?
-}
-
-priv fn push_utf8_cp(mut out: Vec<u8>, cp: u32) {
-    if cp < 0x80u32 {
-        out.push(cp.to_u8())
-    } else if cp < 0x800u32 {
-        out.push((0xC0u32 | (cp >> 6u32)).to_u8())
-        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
-    } else if cp < 0x10000u32 {
-        out.push((0xE0u32 | (cp >> 12u32)).to_u8())
-        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
-        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
-    } else {
-        out.push((0xF0u32 | (cp >> 18u32)).to_u8())
-        out.push((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
-        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
-        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
-    }
-}
-
-/// Parses a JSON string starting at `pos` (where `data[pos] == '"'`), writing unescaped UTF-8 bytes into `out`.
-/// Returns position immediately after the closing `"`.
-priv fn parse_json_str_into(data: [u8], pos: u64, mut out: Vec<u8>) -> u64 fails { LoadError } {
-    let n: u64 = data.len
-    if pos >= n || data[pos] != '"' {
-        fail .BadFormat
-    }
-    let p: u64 = pos + 1u64
-    out.clear()
-    while p < n {
-        let b: u8 = data[p]
-        if b == '"' {
-            return p + 1u64
-        }
-        if b == '\\' {
-            p += 1u64
-            if p >= n {
-                fail .BadFormat
-            }
-            let esc: u8 = data[p]
-            p += 1u64
-            if esc == '"' || esc == '\\' || esc == '/' {
-                out.push(esc)
-            } else if esc == 'n' {
-                out.push('\n')
-            } else if esc == 'r' {
-                out.push('\r')
-            } else if esc == 't' {
-                out.push('\t')
-            } else if esc == 'b' {
-                out.push(8u8)
-            } else if esc == 'f' {
-                out.push(12u8)
-            } else if esc == 'u' {
-                let cp: u32 = parse_hex4(data, p)?
-                p += 4u64
-                // Handle UTF-16 surrogate pair (strictly validate low surrogate range)
-                if cp >= 0xD800u32 && cp <= 0xDBFFu32 {
-                    if p + 6u64 <= n && data[p] == '\\' && data[p + 1u64] == 'u' {
-                        let lo: u32 = parse_hex4(data, p + 2u64)?
-                        if lo < 0xDC00u32 || lo > 0xDFFFu32 {
-                            fail .BadFormat
-                        }
-                        p += 6u64
-                        let full: u32 = 0x10000u32 + (((cp - 0xD800u32) << 10u32) | (lo - 0xDC00u32))
-                        push_utf8_cp(mut out, full)
-                    } else {
-                        fail .BadFormat
-                    }
-                } else if cp >= 0xDC00u32 && cp <= 0xDFFFu32 {
-                    fail .BadFormat
-                } else {
-                    push_utf8_cp(mut out, cp)
-                }
-            } else {
-                fail .BadFormat
-            }
-        } else {
-            out.push(b)
-            p += 1u64
-        }
-    }
-    fail .BadFormat
-}
-
-priv fn parse_json_u32(data: [u8], pos: u64) -> (u32, u64) fails { LoadError } {
-    let n: u64 = data.len
-    let p: u64 = skip_ws(data, pos)
-    let val: u64 = 0u64
-    let digits: u64 = 0u64
-    while p < n && data[p] >= '0' && data[p] <= '9' {
-        if val > MAX_TOKEN_ID / 10u64 + 1u64 {
-            fail .InvalidRank
-        }
-        val = val * 10u64 + (data[p] - '0').to_u64()
-        if val > MAX_TOKEN_ID {
-            fail .InvalidRank
-        }
-        digits += 1u64
-        p += 1u64
-    }
-    if digits == 0u64 {
-        fail .InvalidRank
-    }
-    (val.to_u32(), p)
-}
-
-priv fn bytes_eq_str(v: [u8], s: str) -> bool {
-    let sb: [u8] = s
-    if v.len != sb.len {
-        return false
-    }
-    for i in 0u64..v.len {
-        if v[i] != sb[i] {
-            return false
-        }
-    }
-    true
-}
-
-/// Append one ByteLevel token. A malformed entry invalidates the vocabulary.
 priv fn decode_byte_level_into(utf8: [u8], mut pool: Vec<u8>) -> u16 fails { LoadError } {
     let start: u64 = pool.len()
     let pos: u64 = 0u64
@@ -232,10 +74,8 @@ pub fn load_hf_json_bytes(data: [u8]) -> Tokenizer fails { LoadError } {
 priv fn parse_hf(source: [u8]) -> Tokenizer fails { std.json.Bad, LoadError } {
     let root = std.json.Cursor.new(source)
     let added: Vec<AddedToken> = []
-    let added_ids: Map<u32, u64> = Map.new<u32, u64>()
     let nfc = false
     let detected_kind: Option<PreTokKind> = .None
-    let normalized_added = false
     while root.next_field()? is .Some(field) {
         if field.key_eq("pre_tokenizer") {
             if detected_kind is .Some(_) {
@@ -258,188 +98,141 @@ priv fn parse_hf(source: [u8]) -> Tokenizer fails { std.json.Bad, LoadError } {
         } else if field.key_eq("added_tokens") {
             let tokens = field.value
             while tokens.next_elem()? is .Some(t) {
-                if t.bool_or("single_word", false)? || t.bool_or("lstrip", false)? || t.bool_or("rstrip", false)? {
-                    fail .BadFormat
-                }
-                let id = t.field("id")?.as_u64()?
-                if id > MAX_TOKEN_ID {
-                    fail .InvalidRank
-                }
+                // The serialized ID is advisory. HF resolves it against the model.
+                if t.field("id")?.as_u64()? > std.u32.MAX.to_u64() { fail .InvalidRank }
+                let control = t.bool_or("control", false)?
+                let single_word = t.bool_or("single_word", false)?
+                let lstrip = t.bool_or("lstrip", false)?
+                let rstrip = t.bool_or("rstrip", false)?
                 let text = t.field("content")?.as_str()?
                 let special = t.bool_or("special", false)?
-                if t.bool_or("normalized", !special)? {
-                    normalized_added = true
-                }
-                added_ids.insert(id.to_u32(), added.len())
-                added.push(AddedToken { special, text: move text, id: id.to_u32() })
+                let normalized = t.bool_or("normalized", !special)?
+                added.push(AddedToken { special, normalized, control, single_word, lstrip, rstrip, text: move text, id: MISSING })
             }
         }
     }
     let .Some(kind) = detected_kind else { fail .BadFormat }
-    if !root.at_end() || (nfc && normalized_added) {
+    if !root.at_end() {
         fail .BadFormat
     }
     let model = std.json.Cursor.new(source).field("model")?
-    let vocab_start = model.field("vocab")?.offset()
-    let merges_start = model.field("merges")?.offset()
+    let fields = model.field("vocab")?
+    let ignore_merges = false
+    let merges = model.field("merges")?
     while model.next_field()? is .Some(f) {
         if f.key_eq("type") {
             if f.value.as_str()? != "BPE" {
                 fail .BadFormat
             }
-        } else if f.key_eq("dropout") || f.key_eq("unk_token") {
-            if !(f.value.kind()? is .Null) {
-                fail .BadFormat
-            }
+        } else if f.key_eq("dropout") && !(f.value.kind()? is .Null) {
+            if f.value.as_f64()? != 0.0 { fail .BadFormat }
+        } else if f.key_eq("unk_token") && !(f.value.kind()? is .Null) {
+            let _ = f.value.as_str()?
         } else if f.key_eq("continuing_subword_prefix") || f.key_eq("end_of_word_suffix") {
             if !(f.value.kind()? is .Null) && f.value.as_str()? != "" {
                 fail .BadFormat
             }
-        } else if f.key_eq("ignore_merges") || f.key_eq("byte_fallback") {
-            if !(f.value.kind()? is .Null) && f.value.as_bool()? {
-                fail .BadFormat
-            }
+        } else if f.key_eq("ignore_merges") {
+            ignore_merges = !(f.value.kind()? is .Null) && f.value.as_bool()?
+        } else if f.key_eq("byte_fallback") {
+            // A complete byte alphabet never needs a fallback.
+            if !(f.value.kind()? is .Null) { let _ = f.value.as_bool()? }
         }
     }
-    let data = source
-    let n = data.len
-    if vocab_start == 0u64 || vocab_start >= n || data[vocab_start] != '{' {
-        fail .BadFormat
+    let pool: Vec<u8> = []
+    let entries: Vec<Entry> = []
+    while fields.next_field()? is .Some(field) {
+        let id = field.value.as_u64()?
+        if id > MAX_TOKEN_ID { fail .InvalidRank }
+        let start = pool.len().to_u32()
+        let len = decode_byte_level_into(field.key_str()?, mut pool)?
+        entries.push(Entry { id: id.to_u32(), start, len: len.to_u32() })
     }
-    let key_buf: Vec<u8> = Vec.with_capacity<u8>(128u64)
-    // Pass 2: stream `model.vocab` directly into flat pool arrays (scaled to file size)
-    let est: u64 = (n / 40u64) + 256u64
-    let pool_est: u64 = (n / 4u64) + 1024u64
-    let pool: Vec<u8> = Vec.with_capacity<u8>(pool_est)
-    let entry_off: Vec<u32> = Vec.with_capacity<u32>(est)
-    let entry_len: Vec<u16> = Vec.with_capacity<u16>(est)
-    let entry_rank: Vec<u32> = Vec.with_capacity<u32>(est)
-
-    let vp: u64 = vocab_start + 1u64
-    loop {
-        vp = skip_ws(data, vp)
-        if vp >= n {
-            fail .BadFormat
-        }
-        if data[vp] == '}' {
-            break
-        }
-        if data[vp] == ',' {
-            vp += 1u64
-            continue
-        }
-        vp = parse_json_str_into(data, vp, mut key_buf)?
-        vp = skip_ws(data, vp)
-        if vp >= n || data[vp] != ':' {
-            fail .BadFormat
-        }
-        let (tok_id, np) = parse_json_u32(data, vp + 1u64)?
-        vp = np
-
-        // GPT-2 lists the same special token once in each section.
-        if added_ids.remove(tok_id) is .Some(index) {
-            if !bytes_eq_str(key_buf.view_of(), added[index].text) {
-                fail .InvalidRank
-            }
-            continue
-        }
-        let off: u32 = pool.len().to_u32()
-        let len: u16 = decode_byte_level_into(key_buf.view_of(), mut pool)?
-        entry_off.push(off)
-        entry_len.push(len)
-        entry_rank.push(tok_id)
+    let vocab = build_vocab(move pool, move entries)?
+    let rules = parse_merges(merges, vocab)?
+    let resolved = resolve_hf_added(move added, vocab)?
+    index_added(mut vocab, resolved.view_of(), true)?
+    Tokenizer {
+        cache_id: std.sync.next_unique_id(), kind, nfc,
+        added: build_added(move resolved, nfc)?,
+        vocab: move vocab,
+        model: .Pairs { rules: move rules, ignore_merges }
     }
-
-    let tok = build_tokenizer(kind, move pool, move entry_off, move entry_len, move entry_rank, move added, true, nfc)?
-    let pair_priority: Map<u64, u32> = Map.new<u64, u32>()
-    let merge_ids: Vec<u32> = []
-    parse_merges(data, merges_start, tok, mut pair_priority, mut merge_ids)?
-    let direct_short = verify_short_merges(tok, pair_priority, merge_ids.view_of())
-    tok.model = .Pair {
-        direct_short
-        nfc
-        pair_priority: move pair_priority
-        merge_ids: move merge_ids
-    }
-    move tok
 }
 
-/// Hugging Face stores pairs as either "left right" or ["left", "right"].
-priv fn parse_merges(
-    data: [u8],
-    pos: u64,
-    tok: Tokenizer,
-    mut pair_priority: Map<u64, u32>,
-    mut merge_ids: Vec<u32>,
-) fails { LoadError } {
-    if pos >= data.len || data[pos] != '[' {
-        fail .BadFormat
-    }
-    let p = skip_ws(data, pos + 1u64)
-    let text: Vec<u8> = []
-    let raw: Vec<u8> = []
-    while p < data.len && data[p] != ']' {
-        if merge_ids.len() > 0u64 {
-            if data[p] != ',' {
-                fail .BadFormat
-            }
-            p = skip_ws(data, p + 1u64)
-        }
-        raw.clear()
-        if p < data.len && data[p] == '[' {
-            p = skip_ws(data, parse_json_str_into(data, skip_ws(data, p + 1u64), mut text)?)
-            let _ = decode_byte_level_into(text.view_of(), mut raw)?
-            if p >= data.len || data[p] != ',' {
-                fail .BadFormat
-            }
-            p = skip_ws(data, parse_json_str_into(data, skip_ws(data, p + 1u64), mut text)?)
-            if p >= data.len || data[p] != ']' {
-                fail .BadFormat
-            }
-            p += 1u64
+/// New files use a two-element array, older files a space-separated string.
+priv fn parse_merges(move merges: std.json.Cursor, vocab: ByteVocab) -> Map<u64, Rule> fails { LoadError, std.json.Bad } {
+    let rules = Map.with_capacity<u64, Rule>(vocab.entries.len())
+    let rank = 0u32
+    let bytes: Vec<u8> = []
+    while merges.next_elem()? is .Some(item) {
+        let pair = item
+        bytes.clear()
+        let split = 0u64
+        if pair.kind()? is .Array {
+            let left = pair.next_elem()? ?? fail .BadFormat
+            let right = pair.next_elem()? ?? fail .BadFormat
+            if pair.next_elem()? is .Some(_) { fail .BadFormat }
+            let _ = decode_byte_level_into(left.as_str()?, mut bytes)?
+            split = bytes.len()
+            let _ = decode_byte_level_into(right.as_str()?, mut bytes)?
         } else {
-            p = parse_json_str_into(data, p, mut text)?
-            let i = 0u64
-            while i < text.len() && text[i] != ' ' {
-                i += 1u64
-            }
-            if i == text.len() {
-                fail .BadFormat
-            }
-            let _ = decode_byte_level_into(text.view_of()[0u64..i], mut raw)?
-            let split = raw.len()
-            let _ = decode_byte_level_into(text.view_of()[(i + 1u64)..text.len()], mut raw)?
-            add_merge(tok, raw.view_of(), split, mut pair_priority, mut merge_ids)?
-            p = skip_ws(data, p)
-            continue
+            let text = pair.as_str()?
+            let raw: [u8] = text
+            let sep = std.bytes.find_byte(raw, 0u64, raw.len, ' ')
+            if sep == raw.len { fail .BadFormat }
+            let _ = decode_byte_level_into(raw[0u64..sep], mut bytes)?
+            split = bytes.len()
+            let _ = decode_byte_level_into(raw[(sep + 1u64)..raw.len], mut bytes)?
         }
-        let split = raw.len()
-        let _ = decode_byte_level_into(text.view_of(), mut raw)?
-        add_merge(tok, raw.view_of(), split, mut pair_priority, mut merge_ids)?
-        p = skip_ws(data, p)
+        let left = token_id(vocab, bytes.view_of()[0u64..split])
+        let right = token_id(vocab, bytes.view_of()[split..bytes.len()])
+        let product = token_id(vocab, bytes.view_of())
+        if left == MISSING || right == MISSING || product == MISSING || rank == MISSING {
+            fail .BadFormat
+        }
+        rules.insert(pair_key(left, right), Rule { rank, product })
+        rank += 1u32
     }
-    if p >= data.len {
-        fail .BadFormat
-    }
+    move rules
 }
 
-priv fn add_merge(
-    tok: Tokenizer,
-    raw: [u8],
-    split: u64,
-    mut pair_priority: Map<u64, u32>,
-    mut merge_ids: Vec<u32>,
-) fails { LoadError } {
-    let a = lookup_rank(tok, raw, 0u64, split)
-    let b = lookup_rank(tok, raw, split, raw.len - split)
-    let id = lookup_rank(tok, raw, 0u64, raw.len)
-    if a == NO_RANK || b == NO_RANK || id == NO_RANK || merge_ids.len() > MAX_TOKEN_ID {
-        fail .BadFormat
+priv fn same_flags(a: AddedToken, b: AddedToken) -> bool {
+    a.special == b.special && a.normalized == b.normalized && a.control == b.control &&
+        a.single_word == b.single_word && a.lstrip == b.lstrip && a.rstrip == b.rstrip
+}
+
+/// HF numbers new spellings from the model size, even when IDs have gaps.
+/// Only one declaration per resolved ID participates in matching.
+priv fn resolve_hf_added(move added: Vec<AddedToken>, vocab: ByteVocab) -> Vec<AddedToken> fails { LoadError } {
+    let tokens: Vec<AddedToken> = []
+    let assigned = Map.new<str, u32>()
+    let positions = Map.new<u32, u64>()
+    let next = vocab.entries.len()
+    let raw: Vec<u8> = []
+    for token in move added {
+        if token.text.is_empty() { continue }
+        let id = assigned.lookup_bytes(token.text) ?? MISSING
+        if id == MISSING {
+            raw.clear()
+            let len = decode_byte_level_into(token.text, mut raw) catch { LoadError.BadFormat => 0u16, _ => ? }
+            if len != 0u16 { id = token_id(vocab, raw.view_of()) }
+        }
+        let fresh = id == MISSING
+        if fresh {
+            if next > MAX_TOKEN_ID { fail .InvalidRank }
+            id = next.to_u32()
+            next += 1u64
+            assigned.insert(token.text.clone(), id)
+        }
+        token.id = id
+        if positions.lookup(id) is .Some(i) {
+            if !fresh && same_flags(tokens[i], token) { continue }
+            tokens[i] = move token
+        } else {
+            positions.insert(id, tokens.len())
+            tokens.push(move token)
+        }
     }
-    let key = (a.to_u64() << 32u64) | b.to_u64()
-    if pair_priority.lookup(key) is .Some(_) {
-        fail .BadFormat
-    }
-    pair_priority.insert(key, merge_ids.len().to_u32())
-    merge_ids.push(id)
+    move tokens
 }

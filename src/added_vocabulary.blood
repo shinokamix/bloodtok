@@ -1,0 +1,146 @@
+namespace bloodtok
+
+pub struct AddedToken {
+    pub special: bool
+    pub normalized: bool
+    pub control: bool
+    pub single_word: bool
+    pub lstrip: bool
+    pub rstrip: bool
+    pub text: str
+    pub id: u32
+}
+
+priv struct AddedVocabulary {
+    tokens: Vec<AddedToken>
+    forms: Vec<str>
+    raw: Trie
+    normalized: Trie
+}
+
+/// Node zero is the root. Several declared tokens can share an NFC spelling.
+priv struct Trie {
+    edges: Map<u64, u64>
+    matches: Vec<Vec<u64>>
+    starts: std.bytes.ByteSet
+    has_ordinary: bool
+}
+
+priv fn build_trie(tokens: [AddedToken], forms: [str], normalized: bool) -> Trie {
+    let edges = Map.new<u64, u64>()
+    let matches: Vec<Vec<u64>> = [[]]
+    let starts: Vec<u8> = []
+    let has_ordinary = false
+    for i in 0u64..tokens.len {
+        if tokens[i].normalized != normalized { continue }
+        if !tokens[i].special { has_ordinary = true }
+        let bytes: [u8] = forms[i]
+        starts.push(bytes[0u64])
+        let node = 0u64
+        for b in bytes {
+            let key = (node << 8u64) | b.to_u64()
+            if edges.lookup(key) is .Some(child) {
+                node = child
+            } else {
+                node = matches.len()
+                edges.insert(key, node)
+                matches.push([])
+            }
+        }
+        matches[node].push(i)
+    }
+    Trie { edges: move edges, matches: move matches, starts: std.bytes.ByteSet.of(starts.view_of()), has_ordinary }
+}
+
+priv fn build_added(move tokens: Vec<AddedToken>, nfc: bool) -> AddedVocabulary fails { LoadError } {
+    let forms = Vec.with_capacity<str>(tokens.len())
+    let names = Set.new<str>()
+    for token in tokens {
+        if token.text.is_empty() || !names.insert(token.text.clone()) { fail .BadFormat }
+        if nfc && token.normalized && nfc_needed(token.text) {
+            let bytes = normalize_nfc(token.text)
+            let form = std.text.from_utf8_slice(bytes.view_of()) catch { std.Malformed { .. } => fail .BadFormat }
+            forms.push(move form)
+        } else {
+            forms.push(token.text.clone())
+        }
+    }
+    let raw = build_trie(tokens.view_of(), forms.view_of(), false)
+    let normalized = build_trie(tokens.view_of(), forms.view_of(), true)
+    AddedVocabulary { tokens: move tokens, forms: move forms, raw: move raw, normalized: move normalized }
+}
+
+priv struct SpecialPolicy {
+    all: bool
+    allowed: Set<u32>
+}
+
+priv fn special_policy(mode: EncodeMode, allowed: [u32]) -> SpecialPolicy {
+    let ids = Set.new<u32>()
+    for id in allowed { ids.insert(id) }
+    SpecialPolicy { all: mode == .WithSpecial, allowed: move ids }
+}
+
+@derive(Copy)
+priv struct AddedMatch {
+    start: u64
+    end: u64
+    id: u32
+}
+
+/// Walk from one candidate start, remembering the longest permitted match.
+/// On equal length prefer the lower token ID.
+priv fn longest(tokens: [AddedToken], trie: Trie, policy: SpecialPolicy, bytes: [u8], pos: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let node = 0u64
+    for j in pos..bytes.len {
+        let key = (node << 8u64) | bytes[j].to_u64()
+        let .Some(child) = trie.edges.lookup(key) else { break }
+        node = child
+        let min_id = MISSING
+        for i in trie.matches[node] {
+            let t = tokens[i]
+            if t.special && !policy.all && !policy.allowed.contains(t.id) { continue }
+            if t.id < min_id {
+                min_id = t.id
+                best = .Some(i)
+            }
+        }
+    }
+    best
+}
+
+priv fn next_added(vocab: AddedVocabulary, trie: Trie, policy: SpecialPolicy, bytes: [u8], start: u64) -> Option<AddedMatch> {
+    if trie.edges.len() == 0u64 || (!trie.has_ordinary && !policy.all && policy.allowed.len() == 0u64) {
+        return .None
+    }
+    let search = start
+    while trie.starts.find_first(bytes, search) is .Some(pos) {
+        search = pos + 1u64
+        let .Some(i) = longest(vocab.tokens.view_of(), trie, policy, bytes, pos) else { continue }
+        let token = vocab.tokens[i]
+        let end = pos + vocab.forms[i].len()
+        if token.single_word {
+            if pos > 0u64 && word_at(bytes, previous_scalar(bytes, pos)) { continue }
+            if end < bytes.len && word_at(bytes, end) { continue }
+        }
+        let left = pos
+        if token.lstrip {
+            while left > start {
+                let prev = previous_scalar(bytes, left)
+                let (cp, _) = decode_utf8(bytes, prev)
+                if !is_space_cat(cat_cp(cp)) { break }
+                left = prev
+            }
+        }
+        if token.rstrip {
+            while end < bytes.len {
+                let (cp, width) = decode_utf8(bytes, end)
+                if !is_space_cat(cat_cp(cp)) { break }
+                end += width
+            }
+        }
+        return .Some(AddedMatch { start: left, end, id: token.id })
+    }
+    .None
+}

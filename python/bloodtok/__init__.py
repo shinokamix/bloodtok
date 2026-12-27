@@ -18,7 +18,11 @@ import tempfile
 import threading
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from typing import Collection, Dict, FrozenSet, Iterable, List, Literal, Optional, Sequence, Set, Tuple, Union
+from functools import lru_cache
+from typing import Callable, Collection, Dict, FrozenSet, Iterable, List, Literal, Optional, Sequence, Set, Tuple, TypeVar, Union
+
+_T = TypeVar("_T")
+_U = TypeVar("_U")
 
 __all__ = [
     "Encoding",
@@ -130,7 +134,7 @@ def _load_cdll() -> ctypes.CDLL:
         ("bloodtok_encoder_new", [u64, u64_p, sz], i32),
         ("bloodtok_encoder_free", [u64], i32),
         ("bloodtok_encoder_clear_cache", [u64], i32),
-        ("bloodtok_encoder_encode", [u64, vp, sz, u32, u32_p, sz, u64_p, sz], i32),
+        ("bloodtok_encoder_encode_into", [u64, vp, sz, u32, u32_p, sz, u32_p, sz, u64_p, sz], i32),
         ("bloodtok_encoder_copy_last_tokens", [u64, u32_p, sz, u64_p, sz], i32),
         ("bloodtok_encoder_count", [u64, vp, sz, u64_p, sz], i32),
         ("bloodtok_encoder_decode", [u64, u32_p, sz, u8_p, sz, u64_p, sz], i32),
@@ -187,13 +191,12 @@ def _check_status(status: int, op: str) -> None:
     raise RuntimeError(f"{op}: unexpected FFI status {status}")
 
 
-def _read_added_tokens(vocab_handle: int) -> Tuple[Dict[str, int], Dict[str, int]]:
+def _read_special_tokens(vocab_handle: int) -> Dict[str, int]:
     lib = _lib()
     count = int(lib.bloodtok_vocab_added_count(vocab_handle))
     if count < 0:
         raise RuntimeError("bloodtok_vocab_added_count: invalid bloodtok vocab handle")
     specials: Dict[str, int] = {}
-    ordinary: Dict[str, int] = {}
     cap = 128
     buf = (ctypes.c_uint8 * cap)()
     out_len = (ctypes.c_uint64 * 1)()
@@ -210,12 +213,15 @@ def _read_added_tokens(vocab_handle: int) -> Tuple[Dict[str, int], Dict[str, int
                 vocab_handle, idx, buf, cap, out_len, 1, out_id, 1, out_special, 1
             )
         _check_status(st, "bloodtok_vocab_added_token")
-        text = bytes(memoryview(buf)[: int(out_len[0])]).decode("utf-8")
         if out_special[0]:
+            text = bytes(memoryview(buf)[: int(out_len[0])]).decode("utf-8")
             specials[text] = int(out_id[0])
-        else:
-            ordinary[text] = int(out_id[0])
-    return specials, ordinary
+    return specials
+
+
+@lru_cache(maxsize=32)
+def _disallowed_pattern(tokens: FrozenSet[str]) -> re.Pattern[str]:
+    return re.compile("|".join(re.escape(s) for s in sorted(tokens, key=len, reverse=True)))
 
 
 class _ThreadEncoder:
@@ -235,7 +241,7 @@ class _ThreadEncoder:
         self.byte_buf = (ctypes.c_uint8 * self.byte_cap)()
         self.out_len = (ctypes.c_uint64 * 1)()
 
-    def __del__(self):
+    def __del__(self) -> None:
         h = getattr(self, "handle", 0)
         if h:
             self.handle = 0
@@ -275,11 +281,8 @@ class Encoding:
         self._n_vocab = int(_lib().bloodtok_vocab_n_vocab(vocab_handle))
         if self._n_vocab < 0:
             raise RuntimeError("Invalid bloodtok vocabulary handle")
-        specials, ordinary = _read_added_tokens(vocab_handle)
-        self._special_tokens: Dict[str, int] = specials
-        self._ordinary_added: Dict[str, int] = ordinary
-        self._eot_token: Optional[int] = specials.get("<|endoftext|>")
-        self._regex_cache: Dict[FrozenSet[str], re.Pattern[str]] = {}
+        self._special_tokens = _read_special_tokens(vocab_handle)
+        self._eot_token = self._special_tokens.get("<|endoftext|>")
 
     def close(self) -> None:
         """Releases the vocabulary handle and the current thread's encoder handle."""
@@ -299,10 +302,10 @@ class Encoding:
     def __enter__(self) -> "Encoding":
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         self.close()
 
-    def __del__(self):
+    def __del__(self) -> None:
         h = getattr(self, "_vocab_handle", 0)
         if h:
             self._vocab_handle = 0
@@ -324,7 +327,7 @@ class Encoding:
         return set(self._special_tokens.keys())
 
     def clear_cache(self) -> None:
-        """Clears the current thread's L2 cache immediately and marks other threads to clear on next use."""
+        """Clear this thread's cache now and other threads' caches on their next use."""
         with self._lock:
             self._cache_gen += 1
             gen = self._cache_gen
@@ -361,26 +364,22 @@ class Encoding:
             enc.cache_gen = gen
         return enc
 
-    def _compiled_pattern(self, tokens: Iterable[str]) -> re.Pattern[str]:
-        key = frozenset(tokens)
-        pat = self._regex_cache.get(key)
-        if pat is None:
-            compiled = re.compile("|".join(re.escape(s) for s in sorted(key, key=len, reverse=True)))
-            with self._lock:
-                pat = self._regex_cache.setdefault(key, compiled)
-        return pat
-
-    def _encode_raw(self, enc: _ThreadEncoder, raw: Union[bytes, bytearray, memoryview], with_special: bool) -> int:
+    def _encode_raw(
+        self, enc: _ThreadEncoder, raw: Union[bytes, bytearray, memoryview],
+        with_special: bool = False, allowed: Sequence[int] = (),
+    ) -> int:
+        ids = (ctypes.c_uint32 * len(allowed))(*allowed) if allowed else None
         lib = _lib()
         ptr, length, _keep = _bytes_ptr(raw)
-        st = lib.bloodtok_encoder_encode(
-            enc.handle, ptr, length, 1 if with_special else 0, enc.tok_buf, enc.tok_cap, enc.out_len, 1
+        st = lib.bloodtok_encoder_encode_into(
+            enc.handle, ptr, length, int(with_special), ids, len(allowed),
+            enc.tok_buf, enc.tok_cap, enc.out_len, 1,
         )
         if st == _STATUS_BUFFER_TOO_SMALL:
             needed = int(enc.out_len[0])
             enc.ensure_tok_buf(needed)
             st = lib.bloodtok_encoder_copy_last_tokens(enc.handle, enc.tok_buf, enc.tok_cap, enc.out_len, 1)
-        _check_status(st, "bloodtok_encoder_encode")
+        _check_status(st, "bloodtok_encoder_encode_into")
         return int(enc.out_len[0])
 
     def encode_ordinary(self, text: str) -> List[int]:
@@ -391,7 +390,7 @@ class Encoding:
         n = self._encode_raw(enc, raw, with_special=False)
         return enc.tok_buf[:n]
 
-    def encode_ordinary_array(self, raw: Union[bytes, bytearray, memoryview]) -> array.array:
+    def encode_ordinary_array(self, raw: Union[bytes, bytearray, memoryview]) -> array.array[int]:
         """Returns a copy-safe `array.array('I')` of uint32 token IDs (avoids Python int boxing)."""
         enc = self._encoder()
         n = self._encode_raw(enc, raw, with_special=False)
@@ -417,6 +416,7 @@ class Encoding:
         disallowed_special: Union[Literal["all"], Collection[str]] = "all",
     ) -> List[int]:
         """Encodes `text` following OpenAI `tiktoken`'s `allowed_special` / `disallowed_special` contract."""
+        enc = self._encoder()
         if allowed_special == "all":
             allowed: Set[str] = set(self._special_tokens.keys())
         else:
@@ -428,7 +428,7 @@ class Encoding:
             disallowed = set(disallowed_special)
 
         if disallowed:
-            m = self._compiled_pattern(disallowed).search(text)
+            m = _disallowed_pattern(frozenset(disallowed)).search(text)
             if m:
                 raise ValueError(
                     f"Encountered text corresponding to disallowed special token {m.group(0)!r}.\n"
@@ -438,31 +438,10 @@ class Encoding:
                     "`disallowed_special=()`."
                 )
 
-        if not allowed or not self._special_tokens:
-            return self.encode_ordinary(text)
-
-        # Fast path: all configured special tokens are allowed -> handle entirely inside Blood FFI.
-        if allowed >= set(self._special_tokens.keys()):
-            enc = self._encoder()
-            n = self._encode_raw(enc, text.encode("utf-8"), with_special=True)
-            return enc.tok_buf[:n]
-
-        # Subset of special tokens allowed -> split longest-match in Python (including ordinary added tokens), encode spans in Blood.
-        allowed_map = {s: self._special_tokens[s] for s in allowed if s in self._special_tokens}
-        if not allowed_map:
-            return self.encode_ordinary(text)
-        active_map = {**self._ordinary_added, **allowed_map}
-        pat = self._compiled_pattern(active_map.keys())
-        out: List[int] = []
-        pos = 0
-        for m in pat.finditer(text):
-            if m.start() > pos:
-                out.extend(self.encode_ordinary(text[pos : m.start()]))
-            out.append(active_map[m.group(0)])
-            pos = m.end()
-        if pos < len(text):
-            out.extend(self.encode_ordinary(text[pos:]))
-        return out
+        allow_all = bool(self._special_tokens) and allowed >= self._special_tokens.keys()
+        ids = [] if allow_all else [self._special_tokens[t] for t in allowed if t in self._special_tokens]
+        n = self._encode_raw(enc, text.encode("utf-8"), allow_all, ids)
+        return enc.tok_buf[:n]
 
     def encode_ordinary_batch(self, texts: Sequence[str], *, num_threads: int = 8) -> List[List[int]]:
         return _map_batch(self.encode_ordinary, texts, num_threads)
@@ -512,7 +491,7 @@ class Encoding:
         return _map_batch(lambda toks: self.decode(toks, errors=errors), batch, num_threads)
 
 
-def _map_batch(fn, items: Sequence, num_threads: int) -> list:
+def _map_batch(fn: Callable[[_T], _U], items: Sequence[_T], num_threads: int) -> List[_U]:
     if num_threads <= 1 or len(items) <= 1:
         return [fn(x) for x in items]
     with ThreadPoolExecutor(max_workers=num_threads) as pool:

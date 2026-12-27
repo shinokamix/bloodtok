@@ -1,0 +1,27 @@
+name: Check installed wheel
+description: Exercise the packaged Python binding and native library together
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        python3 -m venv "$RUNNER_TEMP/venv"
+        "$RUNNER_TEMP/venv/bin/pip" install --no-index wheels/bloodtok-*.whl
+        "$RUNNER_TEMP/venv/bin/python" -I - <<'PY'
+        import bloodtok
+
+        # Exercise both native output buffer retries and handle cleanup.
+        text = "hello world " * 2048
+        with bloodtok.from_hf_json("tests/mini.json") as enc:
+            ids = enc.encode_ordinary(text)
+            assert enc.count_ordinary(text) == len(ids)
+            assert enc.decode(ids) == text
+        try:
+            enc.encode_ordinary(text)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("closed encoder accepted input")
+        with bloodtok.from_tiktoken_file("tests/mini.tiktoken", "r50k_base") as enc:
+            assert enc.encode("<|endoftext|>", allowed_special="all") == [enc.eot_token]
+        PY

@@ -27,13 +27,20 @@ jobs:
           scripts/prepare.sh
           blood load .
           blood check
-          blood lint
+          blood lint --dead
+          ! grep -rnE '(^|[^[:alnum:]_])Unsafe([^[:alnum:]_]|$)' python/ffi/src
           blood test
           blood test --release
-      - name: Check Python bindings
+      - name: Type-check Python bindings
+        run: |
+          python3 -m venv "$RUNNER_TEMP/mypy-venv"
+          "$RUNNER_TEMP/mypy-venv/bin/pip" install --quiet mypy==2.5.0
+          "$RUNNER_TEMP/mypy-venv/bin/mypy" --strict python/bloodtok/__init__.py
+      - name: Build Python wheel
         run: |
           blood build bloodtok_ffi --emit cdylib --opt 3 -o libbloodtok.so
-          PYTHONPATH=python python3 python/test.py
+          python3 python/build_wheel.py --lib libbloodtok.so --plat linux_x86_64 --out wheels
+      - uses: ./.github/actions/check-wheel
 
   references:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')

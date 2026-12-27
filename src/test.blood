@@ -113,6 +113,7 @@ priv fn check_corpus(tok: Tokenizer, corpus: Corpus) needs { std.sys.Fs, std.r#t
     let path = "data/corpora/${corpus.file}"
     std.r#test.assert_msg(std.sys.Fs.exists(path)?, "Missing $path. Run scripts/prepare.sh")
     let raw = std.sys.Fs.read(path)?
+    std.r#test.assert_eq(corpus.file, tok.count(raw.view_of()), corpus.count)
     let ids = tok.encode(raw.view_of())
     std.r#test.assert_eq(corpus.file, ids.len(), corpus.count)
     let bytes = std.bytes.Bytes.with_capacity(ids.len() * 4u64)
@@ -229,6 +230,30 @@ test "contract byte vocabulary and decode gaps in both formats" {
     }
 }
 
+test "contract scratch can switch vocabularies between encode and count" {
+    provide { std.sys.Host } {
+        let mini = load_tiktoken_file("tests/mini.tiktoken", "r50k_base")?
+        let full = load_tiktoken_file("data/vocabs/cl100k_base.tiktoken", "cl100k_base")?
+        let scratch = Scratch.new()
+        let out: Vec<u32> = []
+        let text = "aabaa"
+        mini.encode_with(text, mut scratch, mut out)
+        check_ids("mini", out.view_of(), mini.encode(text).view_of())
+        out.clear()
+        full.encode_with(text, mut scratch, mut out)
+        check_ids("full", out.view_of(), full.encode(text).view_of())
+        assert mini.count_with(text, mut scratch) == mini.encode(text).len()
+        assert full.count_with(text, mut scratch) == full.encode(text).len()
+        let hf = load_hf_json_file("tests/mini.json")?
+        out.clear()
+        hf.encode_with(text, mut scratch, mut out)
+        check_ids("HF after rank", out.view_of(), hf.encode(text).view_of())
+        out.clear()
+        full.encode_with(text, mut scratch, mut out)
+        check_ids("rank after HF", out.view_of(), full.encode(text).view_of())
+    }
+}
+
 priv fn reject_vocab(data: str, hf: bool) needs { std.r#test.Asserts } {
     let result: Result<Tokenizer, LoadError> = if hf {
         try load_hf_json_bytes(data)
@@ -263,6 +288,43 @@ priv fn reject_change(source: str, from_text: str, replacement: str) needs { std
     reject_vocab(changed, true)
 }
 
+test "contract allowed special policy selects an eligible NFC alias" {
+    provide { std.sys.Host } {
+        let hf = std.sys.Fs.read_text("tests/mini.json")?
+        let source = hf.replace(r#""added_tokens": ["#, r#""normalizer":{"type":"NFC"},"added_tokens":[{"content":"Xe\u0301","id":262,"special":true,"normalized":true},{"content":"Xé","id":263,"special":false,"normalized":true},"#)
+        let tok = load_hf_json_bytes(source)?
+        check_ids("ordinary alias", tok.encode("Xé").view_of(), [263u32])
+        check_ids("lower ID", tok.encode("Xé", .WithSpecial).view_of(), [262u32])
+    }
+}
+
+test "contract special allowlist permits shorter ordinary matches and reuses scratch" {
+    provide { std.sys.Host } {
+        let hf = std.sys.Fs.read_text("tests/mini.json")?
+        let source = hf.replace(r#""added_tokens": ["#,
+            r#""added_tokens": [{"content":"<tool>","id":262,"special":false,"normalized":false},{"content":"<tool>end","id":263,"special":true,"normalized":false},"#)
+        let tok = load_hf_json_bytes(source)?
+        let scratch = Scratch.new()
+        let ids: Vec<u32> = []
+        tok.encode_with("<tool>end<tool>", mut scratch, mut ids, .Ordinary, [263u32])
+        check_ids("longest", ids.view_of(), [263u32, 262u32])
+        ids.clear()
+        tok.encode_with("<tool>end<|endoftext|>", mut scratch, mut ids, .Ordinary, [50256u32])
+        check_ids("permitted", ids.view_of(), [262u32, 101u32, 110u32, 100u32, 50256u32])
+    }
+}
+
+test "contract HF malformed bytes preserve higher priority cross-scalar merges" {
+    provide { std.sys.Host } {
+        let hf = std.sys.Fs.read_text("tests/mini.json")?
+        let source = hf.replace(r#""merges": ["#, r#""merges": [["¡","Ģ"],["Â","¡"],"#).replace(r#""vocab": {"#, r#""vocab": {"¡Ģ":261,"Â¡":262,"#)
+        let tok = load_hf_json_bytes(source)?
+        let raw: [u8; 3] = [194u8, 161u8, 128u8]
+        check_ids("cross-scalar", tok.encode(raw).view_of(), [194u32, 261u32])
+        assert tok.count(raw) == 2u64
+    }
+}
+
 test "contract reject invalid HF models, merges, added tokens and pre-tokenizers" {
     provide { std.sys.Host } {
         let hf = std.sys.Fs.read_text("tests/mini.json")?
@@ -273,15 +335,14 @@ test "contract reject invalid HF models, merges, added tokens and pre-tokenizers
         reject_change(hf, "\"aa\": 256", "\"aa\": 50256")
         reject_change(hf, "\"BPE\"", "\"WordPiece\"")
         reject_change(hf, "[\"a\", \"a\"]", "[\"a\", \"missing\"]")
-        reject_change(hf, "[\"a\", \"a\"]", "[\"a\", \"a\"], [\"a\", \"a\"]")
         reject_change(hf, "[\"a\", \"a\"]", "[\"a\", \"b\"]")
         reject_change(hf, "\"BPE\"", "\"BPE\", \"dropout\": 0.1")
-        reject_change(hf, "\"BPE\"", "\"BPE\", \"ignore_merges\": true")
+        reject_change(hf, "\"BPE\"", "\"BPE\", \"ignore_merges\": 1")
         reject_change(hf, "\"add_prefix_space\": false", "\"add_prefix_space\": true")
         reject_change(hf, "\"pre_tokenizer\": {\"type\": \"ByteLevel\"", "\"pre_tokenizer\": {\"type\": \"Whitespace\"")
         reject_change(hf, "\"decoder\": {\"type\": \"ByteLevel\"", "\"decoder\": {\"type\": \"WordPiece\"")
-        reject_change(hf, "\"lstrip\": false", "\"lstrip\": true")
-        reject_change(hf, "\"single_word\": false", "\"single_word\": true")
+        reject_change(hf, "\"lstrip\": false", "\"lstrip\": 1")
+        reject_change(hf, "\"single_word\": false", "\"single_word\": 1")
         reject_change(hf, "\"model\":", "\"normalizer\": {\"type\": \"Lowercase\"}, \"model\":")
     }
 }
@@ -296,7 +357,7 @@ test "contract HF pair order, unreachable vocabulary entries, overlapping tokens
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let data = std.sys.Fs.read("tests/pairs.json")?
         let models = std.json.decode_bytes<Vec<PairModel>>(data.view_of())?
-        assert models.len() == 3u64
+        assert models.len() == 13u64
         for model in models {
             let tok = load_hf_json_bytes(model.source)?
             check_examples(tok, model.examples.view_of(), .Ordinary)?
@@ -341,7 +402,25 @@ test "OpenAI cl100k_base truncated UTF-8 and arbitrary byte round trips" (seed: 
             raw.push(rng.below(256u64).to_u8())
         }
         let ids = tok.encode(raw.view_of())
+        assert tok.count(raw.view_of()) == ids.len()
         assert std.bytes.eq(tok.decode_bytes(ids.view_of())?.view_of(), raw.view_of())
+    }
+}
+
+test "contract counting invalid bytes between special tokens uses bounded output memory" {
+    provide { std.sys.Host } {
+        let tok = load_tiktoken_file("tests/mini.tiktoken", "r50k_base")?
+        let raw = std.bytes.Bytes.new()
+        for _ in 0u64..100000u64 {
+            raw.push_bytes([255u8])
+            raw.push_str("<|endoftext|>")
+        }
+        let scratch = Scratch.new()
+        let before = std.perf.heap_bytes()
+        let count = tok.count_with(raw.view_of(), mut scratch, .WithSpecial)
+        let allocated = std.perf.heap_bytes() - before
+        assert count == 200000u64
+        std.r#test.assert_msg(allocated < 65536u64, "count allocated $allocated bytes")
     }
 }
 
@@ -350,13 +429,16 @@ priv fn hot_encode_zero_alloc(mut encoder: Encoder, bytes: [u8], mut out: Vec<u3
     encoder.encode_into(bytes, mut out)
 }
 
-test "contract warmed encoder performs no heap allocations or buffer copies" {
+test "contract short requests use bounded memory and warmed encoding allocates nothing" {
     provide { std.sys.Host } {
         let tok = load_tiktoken_file("tests/mini.tiktoken", "r50k_base")?
+        let before = std.perf.heap_bytes()
         let encoder = tok.encoder()
         let out = Vec.with_capacity<u32>(256u64)
         let sample = "hello world! don't panic 123456 hello world"
         encoder.encode_into(sample, mut out)
+        let allocated = std.perf.heap_bytes() - before
+        std.r#test.assert_msg(allocated < 32768u64, "first request allocated $allocated bytes")
         out.clear()
         hot_encode_zero_alloc(mut encoder, sample, mut out)
         assert tok.decode(out.view_of())? == sample

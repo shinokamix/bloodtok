@@ -1,0 +1,67 @@
+namespace bloodtok
+
+/// Match tiktoken's _encode_bytes. The last split may disappear when the
+/// remaining bytes arrive, so merge the last piece and the raw suffix together.
+@inline(never)
+priv fn encode_invalid(tok: Tokenizer, bytes: [u8], at: u64, mut scratch: Scratch, mut out: TokenOutput) {
+    // Rewinding the last split needs its actual IDs, including long pieces.
+    let prefix = bytes[0u64..at]
+    let base = out.ids.len()
+    let drained_ids = 0u64
+    let drained_bytes = 0u64
+    let start = 0u64
+    while start < at {
+        let end = next_piece(tok.kind, prefix, start)
+        let before = out.ids.len()
+        encode_piece(tok, prefix[start..end], mut scratch, mut out.ids)
+        if end == at {
+            let rewind = space_token_len(tok, out.ids[before]) > 0u64
+            out.ids.truncate(before)
+            if rewind {
+                let (ids, size) = trailing_spaces(tok, out.ids.view_of()[base..before])
+                start -= size
+                out.ids.truncate(before - ids)
+                if out.count_only && before - ids == base {
+                    start -= drained_bytes
+                    out.total -= drained_ids
+                }
+            }
+            break
+        }
+        if out.count_only && out.ids.len() >= 1024u64 {
+            // Only a trailing run of whitespace can be retracted after a flush.
+            let (ids, size) = trailing_spaces(tok, out.ids.view_of())
+            if ids != out.ids.len() {
+                drained_ids = 0u64
+                drained_bytes = 0u64
+            }
+            drained_ids += ids
+            drained_bytes += size
+            out.total += out.ids.len()
+            out.ids.clear()
+        }
+        start = end
+    }
+    encode_piece(tok, bytes[start..bytes.len], mut scratch, mut out.ids)
+    commit_output(mut out)
+}
+
+priv fn trailing_spaces(tok: Tokenizer, ids: [u32]) -> (u64, u64) {
+    let keep = ids.len
+    let size = 0u64
+    while keep > 0u64 {
+        let len = space_token_len(tok, ids[keep - 1u64])
+        if len == 0u64 { break }
+        size += len
+        keep -= 1u64
+    }
+    (ids.len - keep, size)
+}
+
+priv fn space_token_len(tok: Tokenizer, id: u32) -> u64 {
+    let bytes = entry_bytes(tok.vocab, tok.vocab.by_id[id.to_u64()])
+    for b in bytes {
+        if b != ' ' && b != '\n' && b != '\t' { return 0u64 }
+    }
+    bytes.len
+}

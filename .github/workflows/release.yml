@@ -58,7 +58,8 @@ jobs:
           scripts/prepare.sh
           blood load .
           blood check
-          blood lint
+          blood lint --dead
+          ! grep -rnE '(^|[^[:alnum:]_])Unsafe([^[:alnum:]_]|$)' python/ffi/src
           blood test --release
 
       - name: Build Python wheel
@@ -98,11 +99,7 @@ jobs:
             --plat "$PLAT" \
             --out wheels
 
-      - name: Check the installed wheel
-        run: |
-          python3 -m venv /tmp/smoke-venv
-          /tmp/smoke-venv/bin/pip install wheels/bloodtok-*.whl
-          /tmp/smoke-venv/bin/python -I python/test.py
+      - uses: ./.github/actions/check-wheel
 
       - name: Upload Python wheels
         uses: actions/upload-artifact@v4

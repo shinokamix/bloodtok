@@ -1,0 +1,32 @@
+namespace bloodtok
+
+@derive(Copy, Eq, Show)
+pub struct UnknownToken {
+    pub id: u32
+}
+
+/// Append decoded raw bytes into `out` or fail at the first ID absent from this vocabulary.
+pub fn Tokenizer.decode_bytes_into(tok: Tokenizer, tokens: [u32], mut out: std.bytes.Bytes) fails { UnknownToken } {
+    for id in tokens {
+        if id.to_u64() >= tok.vocab.by_id.len() { fail UnknownToken { id } }
+        let entry = tok.vocab.by_id[id.to_u64()]
+        if entry == MISSING { fail UnknownToken { id } }
+        if entry.to_u64() < tok.vocab.entries.len() {
+            out.push_bytes(entry_bytes(tok.vocab, entry))
+        } else {
+            out.push_str(tok.added.forms[entry.to_u64() - tok.vocab.entries.len()])
+        }
+    }
+}
+
+/// Return raw bytes or fail at the first ID absent from this vocabulary.
+pub fn Tokenizer.decode_bytes(tok: Tokenizer, tokens: [u32]) -> std.bytes.Bytes fails { UnknownToken } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(tokens.len * 4u64)
+    tok.decode_bytes_into(tokens, mut out)?
+    move out
+}
+
+pub fn Tokenizer.decode(tok: Tokenizer, tokens: [u32]) -> str fails { UnknownToken, std.Malformed } {
+    let b: std.bytes.Bytes = tok.decode_bytes(tokens)?
+    b.to_str()?
+}
