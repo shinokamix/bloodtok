@@ -22,41 +22,41 @@
 <rect x="264" y="50" width="10" height="8" rx="1.5" fill="#d0d7de"/>
 <text x="279" y="58" class="unit">tiktoken / tokenizers</text>
 <text x="32" y="96" class="lbl">o200k</text>
-<rect x="124" y="76" width="270.1" height="10" rx="2" fill="#dc1f3a"/>
-<text x="402.1" y="85" class="val">65.4</text>
-<rect x="124" y="88" width="171.6" height="9" rx="2" fill="#e56b7d"/>
-<text x="303.6" y="96" class="val-mid">41.6</text>
-<rect x="124" y="99" width="98.9" height="8" rx="2" fill="#d0d7de"/>
-<text x="230.9" y="107" class="val-mid">24.0<tspan dx="6" class="val-dim">tiktoken 0.14</tspan></text>
-<text x="788" y="90" text-anchor="end"><tspan class="ratio">2.7×</tspan><tspan dx="4" class="ratio-sub">array</tspan></text>
+<rect x="124" y="76" width="300.8" height="10" rx="2" fill="#dc1f3a"/>
+<text x="432.8" y="85" class="val">73.3</text>
+<rect x="124" y="88" width="183.0" height="9" rx="2" fill="#e56b7d"/>
+<text x="315.0" y="96" class="val-mid">44.6</text>
+<rect x="124" y="99" width="108.0" height="8" rx="2" fill="#d0d7de"/>
+<text x="240.0" y="107" class="val-mid">26.3<tspan dx="6" class="val-dim">tiktoken 0.14</tspan></text>
+<text x="788" y="90" text-anchor="end"><tspan class="ratio">2.8×</tspan><tspan dx="4" class="ratio-sub">array</tspan></text>
 <text x="788" y="105" text-anchor="end" class="ratio-sub">1.7× list</text>
 <text x="32" y="140" class="lbl">cl100k</text>
-<rect x="124" y="120" width="293.1" height="10" rx="2" fill="#dc1f3a"/>
-<text x="425.1" y="129" class="val">71.0</text>
-<rect x="124" y="132" width="184.0" height="9" rx="2" fill="#e56b7d"/>
-<text x="316.0" y="140" class="val-mid">44.6</text>
-<rect x="124" y="143" width="70.5" height="8" rx="2" fill="#d0d7de"/>
-<text x="202.5" y="151" class="val-mid">17.1<tspan dx="6" class="val-dim">tiktoken 0.14</tspan></text>
-<text x="788" y="134" text-anchor="end"><tspan class="ratio">4.2×</tspan><tspan dx="4" class="ratio-sub">array</tspan></text>
-<text x="788" y="149" text-anchor="end" class="ratio-sub">2.6× list</text>
+<rect x="124" y="120" width="307.5" height="10" rx="2" fill="#dc1f3a"/>
+<text x="439.5" y="129" class="val">75.0</text>
+<rect x="124" y="132" width="184.2" height="9" rx="2" fill="#e56b7d"/>
+<text x="316.2" y="140" class="val-mid">44.9</text>
+<rect x="124" y="143" width="75.5" height="8" rx="2" fill="#d0d7de"/>
+<text x="207.5" y="151" class="val-mid">18.4<tspan dx="6" class="val-dim">tiktoken 0.14</tspan></text>
+<text x="788" y="134" text-anchor="end"><tspan class="ratio">4.1×</tspan><tspan dx="4" class="ratio-sub">array</tspan></text>
+<text x="788" y="149" text-anchor="end" class="ratio-sub">2.4× list</text>
 <text x="32" y="184" class="lbl">gpt2</text>
-<rect x="124" y="164" width="210.7" height="10" rx="2" fill="#dc1f3a"/>
-<text x="342.7" y="173" class="val">51.0</text>
-<rect x="124" y="176" width="148.3" height="9" rx="2" fill="#e56b7d"/>
-<text x="280.3" y="184" class="val-mid">35.9</text>
+<rect x="124" y="164" width="209.2" height="10" rx="2" fill="#dc1f3a"/>
+<text x="341.2" y="173" class="val">51.0</text>
+<rect x="124" y="176" width="144.8" height="9" rx="2" fill="#e56b7d"/>
+<text x="276.8" y="184" class="val-mid">35.3</text>
 <rect x="124" y="187" width="452.0" height="8" rx="2" fill="#d0d7de"/>
-<text x="584.0" y="195" class="val-mid">109.5<tspan dx="6" class="val-dim">tokenizers 1.0</tspan></text>
-<text x="788" y="178" text-anchor="end"><tspan class="ratio-dim">0.47×</tspan><tspan dx="4" class="ratio-sub">array</tspan></text>
-<text x="788" y="193" text-anchor="end" class="ratio-sub">0.33× list</text>
+<text x="584.0" y="195" class="val-mid">110.2<tspan dx="6" class="val-dim">tokenizers 1.0</tspan></text>
+<text x="788" y="178" text-anchor="end"><tspan class="ratio-dim">0.46×</tspan><tspan dx="4" class="ratio-sub">array</tspan></text>
+<text x="788" y="193" text-anchor="end" class="ratio-sub">0.32× list</text>
 <text x="32" y="228" class="lbl">qwen2.5</text>
-<rect x="124" y="208" width="187.0" height="10" rx="2" fill="#dc1f3a"/>
-<text x="319.0" y="217" class="val">45.3</text>
-<rect x="124" y="220" width="135.9" height="9" rx="2" fill="#e56b7d"/>
-<text x="267.9" y="228" class="val-mid">32.9</text>
-<rect x="124" y="231" width="433.5" height="8" rx="2" fill="#d0d7de"/>
-<text x="565.5" y="239" class="val-mid">105.0<tspan dx="6" class="val-dim">tokenizers 1.0</tspan></text>
-<text x="788" y="222" text-anchor="end"><tspan class="ratio-dim">0.43×</tspan><tspan dx="4" class="ratio-sub">array</tspan></text>
-<text x="788" y="237" text-anchor="end" class="ratio-sub">0.31× list</text>
+<rect x="124" y="208" width="189.1" height="10" rx="2" fill="#dc1f3a"/>
+<text x="321.1" y="217" class="val">46.1</text>
+<rect x="124" y="220" width="136.9" height="9" rx="2" fill="#e56b7d"/>
+<text x="268.9" y="228" class="val-mid">33.4</text>
+<rect x="124" y="231" width="433.0" height="8" rx="2" fill="#d0d7de"/>
+<text x="565.0" y="239" class="val-mid">105.5<tspan dx="6" class="val-dim">tokenizers 1.0</tspan></text>
+<text x="788" y="222" text-anchor="end"><tspan class="ratio-dim">0.44×</tspan><tspan dx="4" class="ratio-sub">array</tspan></text>
+<text x="788" y="237" text-anchor="end" class="ratio-sub">0.32× list</text>
 <line x1="32" y1="262" x2="788" y2="262" stroke="#e5e7eb" stroke-width="1"/>
 <text x="32" y="290" class="sec">Native Blood vs Rust, 16-thread batch <tspan class="unit">(20 MiB multilingual, MiB/s)</tspan></text>
 <rect x="598" y="281" width="10" height="8" rx="1.5" fill="#dc1f3a"/>
@@ -64,29 +64,29 @@
 <rect x="684" y="281" width="10" height="8" rx="1.5" fill="#d0d7de"/>
 <text x="699" y="289" class="unit">Rust baseline</text>
 <text x="32" y="325" class="lbl">o200k</text>
-<rect x="124" y="308" width="98.6" height="12" rx="2" fill="#dc1f3a"/>
-<text x="230.6" y="318" class="val">204</text>
-<rect x="124" y="323" width="53.9" height="9" rx="2" fill="#d0d7de"/>
-<text x="185.9" y="331" class="val-mid">111<tspan dx="6" class="val-dim">tiktoken-rs 0.12</tspan></text>
-<text x="788" y="325" text-anchor="end" class="ratio">1.8×</text>
+<rect x="124" y="308" width="100.6" height="12" rx="2" fill="#dc1f3a"/>
+<text x="232.6" y="318" class="val">211</text>
+<rect x="124" y="323" width="52.9" height="9" rx="2" fill="#d0d7de"/>
+<text x="184.9" y="331" class="val-mid">111<tspan dx="6" class="val-dim">tiktoken-rs 0.12</tspan></text>
+<text x="788" y="325" text-anchor="end" class="ratio">1.9×</text>
 <text x="32" y="363" class="lbl">cl100k</text>
-<rect x="124" y="346" width="108.4" height="12" rx="2" fill="#dc1f3a"/>
-<text x="240.4" y="356" class="val">224</text>
-<rect x="124" y="361" width="39.7" height="9" rx="2" fill="#d0d7de"/>
-<text x="171.7" y="369" class="val-mid">82<tspan dx="6" class="val-dim">tiktoken-rs 0.12</tspan></text>
-<text x="788" y="363" text-anchor="end" class="ratio">2.7×</text>
+<rect x="124" y="346" width="105.3" height="12" rx="2" fill="#dc1f3a"/>
+<text x="237.3" y="356" class="val">221</text>
+<rect x="124" y="361" width="39.9" height="9" rx="2" fill="#d0d7de"/>
+<text x="171.9" y="369" class="val-mid">84<tspan dx="6" class="val-dim">tiktoken-rs 0.12</tspan></text>
+<text x="788" y="363" text-anchor="end" class="ratio">2.6×</text>
 <text x="32" y="401" class="lbl">gpt2</text>
-<rect x="124" y="384" width="197.1" height="12" rx="2" fill="#dc1f3a"/>
-<text x="329.1" y="394" class="val">407</text>
+<rect x="124" y="384" width="170.4" height="12" rx="2" fill="#dc1f3a"/>
+<text x="302.4" y="394" class="val">357</text>
 <rect x="124" y="399" width="452.0" height="9" rx="2" fill="#d0d7de"/>
-<text x="584.0" y="407" class="val-mid">935<tspan dx="6" class="val-dim">tokenizers 1.0</tspan></text>
-<text x="788" y="401" text-anchor="end" class="ratio-dim">0.44×</text>
+<text x="584.0" y="407" class="val-mid">947<tspan dx="6" class="val-dim">tokenizers 1.0</tspan></text>
+<text x="788" y="401" text-anchor="end" class="ratio-dim">0.38×</text>
 <text x="32" y="439" class="lbl">qwen2.5</text>
-<rect x="124" y="422" width="123.2" height="12" rx="2" fill="#dc1f3a"/>
-<text x="255.2" y="432" class="val">255</text>
-<rect x="124" y="437" width="286.8" height="9" rx="2" fill="#d0d7de"/>
-<text x="418.8" y="445" class="val-mid">593<tspan dx="6" class="val-dim">tokenizers 1.0</tspan></text>
-<text x="788" y="439" text-anchor="end" class="ratio-dim">0.43×</text>
+<rect x="124" y="422" width="109.7" height="12" rx="2" fill="#dc1f3a"/>
+<text x="241.7" y="432" class="val">230</text>
+<rect x="124" y="437" width="304.2" height="9" rx="2" fill="#d0d7de"/>
+<text x="436.2" y="445" class="val-mid">638<tspan dx="6" class="val-dim">tokenizers 1.0</tspan></text>
+<text x="788" y="439" text-anchor="end" class="ratio-dim">0.36×</text>
 <line x1="32" y1="468" x2="788" y2="468" stroke="#e5e7eb" stroke-width="1"/>
 <text x="32" y="488" class="foot">Median of 5 runs, cold cache, zero unsafe, FNV-1a token parity verified</text>
 <text x="788" y="488" text-anchor="end" class="foot">bench/run.sh</text>
